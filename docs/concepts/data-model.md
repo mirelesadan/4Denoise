@@ -10,8 +10,30 @@ scan coordinates followed by two reciprocal-space detector coordinates.
 | 3D stack | `(N,)` | `(Ky, Kx)` | `None` |
 | 4D scan | `(Ry, Rx)` | `(Ky, Kx)` | `(Ry, Rx)` |
 
-A 3D stack does not retain a 2D scan layout unless you provide it when
-reshaping or undoing a row-major unfold. `real_units` and
+Use `data.axis_names` or `source.axis_names` to check the layout. The detector
+row index is `Ky` and the column index is `Kx`. Pixel indices increase down and
+right. Centered calibrated Cartesian coordinates increase up and right.
+The order never changes to `(x, y)` when switching units. A file may use other
+labels: the [reader](../guides/io-and-calibration.md#inspect-before-loading)
+preserves those labels separately. R/Q is the name of the relationship between
+the two coordinate frames, not a second array convention.
+
+A 3D stack does not retain a 2D scan layout unless supplied separately or
+saved with traversal metadata. Unfolding the scan produces a stack of
+diffraction patterns, `(Ry*Rx, Ky, Kx)`. Unfolding the detector produces
+`(Ky*Kx, Ry, Rx)` instead: those frames are real-space images. Undo that
+traversal before asking for a diffraction pattern. Polar and cepstral axes
+are named `(Kr, Ktheta)` and `(Cy, Cx)`, respectively.
+
+Use `reshape(Ry, Rx, Ky, Kx)` to fold an untagged row-major stack of
+patterns with a known scan shape. A raw reshape does not undo a traversal.
+For a tagged unfolding use `unfold(undo=True)`; choose `return_array=True`
+on `reshape` only if you want to work directly in NumPy storage order.
+Changing the detector shape by reshaping or replacing the array discards
+detector calibration. Use `resize` or `crop` to resample with geometry.
+`swap_domains` exchanges the two pairs of axes of a Cartesian 4D scan only.
+
+`real_units` and
 `real_conv_factor` describe the scan axes; `reciprocal_units` and
 `reciprocal_conv_factor` describe the detector axes. Conversion factors
 are units per pixel. `real_conv_factor` can also be `(y, x)` for unequal
@@ -37,7 +59,10 @@ See [peaks and strain](../guides/peaks-and-strain.md) for this distinction.
 | `DiffractionSource` | Read-only file-backed access, not a public `.array` | `HyperData.open(path)` inside a `with` block |
 | `ReciprocalSpace` | One in-memory diffraction pattern or reduction | `data.get_dp()` or `source.get_dp()` |
 | `RealSpace` | One in-memory 2D scan image with scan calibration | A virtual image or a strain component view |
-| `PeakScanResult` | Ragged per-pattern coordinates, scores, provenance, and optional intensities | `source.get_peaks()` without a destination, or `PeakScanResult.load(path)` |
+| `AlignmentPreview` | Original sampled patterns, their scan indices, fits and estimated detector crop | `data.preview_alignment()` or `source.preview_alignment()` |
+| `AlignmentDiagnostics` | Per-pattern offsets, match scores, screening flags and measured residuals | Second result of `alignment(return_diagnostics=True)` |
+| `PeakScanResult` | Ragged per-pattern coordinates, scores, provenance, and optional intensities | `data.get_peaks(..., return_scan=True)`, `source.get_peaks(...)` without a destination, or `PeakScanResult.load(path)` |
+| `StrainResult` | Fitted components, fitting errors, reference coverage and optional leave-one-out estimates | `data.get_strains(...)` |
 
 `PeakScanResult` is not itself a `RealSpace` image: each scan position can
 contain a different number of peaks. Its entries are NumPy **object arrays**
@@ -54,8 +79,14 @@ Active geometry determines how present pixels are interpreted: scan spacing
 and origin, reciprocal sampling, the stored beam center, polar/cepstral axes,
 and verified R/Q calibration. Crop, resize, flips, and diffraction rotation
 update these together or invalidate records that no longer describe the
-result. A current stored beam center takes precedence over historical
-mean-fit coordinates; stale shapes are rejected rather than used silently.
+result. For a Cartesian detector, `center=None` takes the current stored
+beam center before historical mean-fit coordinates, then uses the subpixel
+image midpoint if there is no recorded center. Stale shapes are rejected.
+Use `center="midpoint"` to ignore beam metadata, or pass an explicit
+`(Ky, Kx)` pixel position to `to_polar`, `rotate_dps`, `get_braggness` or
+an annular `virtual_image`. In `get_strains`, explicit peak origins instead
+use `peak_units`. Calibrated detector coordinates are still referenced to
+the image midpoint: changing the beam center does not move the axis labels.
 
 `acquisition_metadata` instead describes the original experiment. Its
 recorded shape, vendor axes, and instrument settings do not become the
@@ -72,6 +103,7 @@ metadata before chaining a shape-changing operation.
 
 ## In-Memory Objects and Disk-Backed Sources
 
+Start with `HyperData.inspect(path)` to check the header and memory estimate.
 `HyperData(path)` loads pixels into RAM. `HyperData.open(path)` instead owns
 a read-only `DiffractionSource` for a 3D/4D file within a `with` block. Its
 shape, dtype and descriptive/calibration metadata are available without
@@ -87,9 +119,12 @@ An output is not necessarily small merely because the input is disk-backed:
 | --- | --- | --- |
 | `get_dp()` | `ReciprocalSpace` | One pattern/reduction |
 | `virtual_image()` | `RealSpace` | One complete 2D scan image; 4D scans only |
+| `get_braggness()` | `BraggnessResult` | Score and validity arrays over scan positions |
 | `get_peaks()` | `PeakScanResult` | The entire ragged peak collection |
 | `get_peaks(destination=...)` | Saved path | Incrementally written peak tables |
 | `to_polar`, `to_cartesian`, `resize`, `remove_bg` with `destination` | Saved path | Diffraction output written to disk |
+| `clip`, `normalize`, `standardize`, `block_direct_beam`, `rotate_dps` with `destination` | Saved path | Processed patterns on disk |
+| `alignment`, pattern-wise `denoise` with `destination` | Saved path | Aligned or filtered scan on disk |
 | `load()` | `HyperData` | The entire diffraction array |
 
 The source-to-file background operation requires a fixed 2D background;
@@ -116,6 +151,11 @@ or `HyperData(...)` to load all pixels. A peak file from
 Its numeric tables also allow selected h5py slices without loading all peaks.
 No pickle is used for these saved metadata/peak records.
 
+On a dataset or open source, `history()` returns a copy of the processing
+summary. It describes the steps that produced the current array, not the
+original instrument settings or every action in a notebook. See
+[processing history](../guides/io-and-calibration.md#processing-history).
+
 File-output operations are atomic by default and replacement is explicit.
 Atomicity applies to each output file, not a transaction across several
 workflow steps. Reserve disk space for temporary output and, when replacing,
@@ -130,6 +170,11 @@ The private `fourdenoise_denoising` module separates numerical algorithms
 from method lookup, validation, and dimensional routing. It receives an
 object factory when it needs to construct a `HyperData`, rather than importing
 the main module.
+
+The same detector, alignment, Braggness and intensity kernels are used by
+in-memory datasets and disk-backed sources. The source controls block sizes
+and file ownership; it does not silently replace a global calculation with
+independent local fits.
 
 `RealSpace.show()` and `ReciprocalSpace.show()` keep their public signatures
 and delegate rendering to `fourdenoise_views`. Plotting does not own or replace

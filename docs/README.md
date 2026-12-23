@@ -46,7 +46,7 @@ Private implementation classes and unfinished helpers are not public API.
 | Guides | `docs/guides/denoising-and-unfolding.md` | Choosing a denoiser, 4D-to-3D traversal, reversible folding, and rank diagnostics. |
 | Guides | `docs/guides/peaks-and-strain.md` | Peak detection/refinement, intensity integration, strain inputs, and interpretation. |
 | API reference | `docs/reference/hyperdata.rst` | Public `HyperData` methods and their exact signatures. |
-| API reference | `docs/reference/views-and-results.rst` | Image views, `PeakDetectionResult`, ragged `PeakScanResult`, Braggness, R/Q, and strain results. |
+| API reference | `docs/reference/views-and-results.rst` | Image views, alignment previews and fits, peak collections, Braggness, R/Q, and strain reliability. |
 | API reference | `docs/reference/utilities.rst` | Selected public standalone functions, including `read_4D` and `plot_traversals`. |
 | Case study | `docs/case-studies/3d-strain-mapping.md` | Data citation, assumptions, processing notebook, reconstruction, and MATLAB GUI. |
 | Help | `docs/troubleshooting.md` | Installation, environment selection, file loading, calibration, and memory issues. |

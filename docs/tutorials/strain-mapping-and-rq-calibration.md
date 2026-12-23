@@ -19,12 +19,16 @@ calibration from a hexagon or use an arbitrary 90-degree component swap.
 ## What You Will Learn
 
 - Supply global or per-pattern references and variable-length measured peaks.
-- Fit missing/extra peaks with neighborhood-gated assignment and optional
-  measured-intensity weights, while retaining failures as invalid values.
+- Reassign neighbors after fitting with `match_peaks="iterative"`. Allow
+  missing/extra peaks and measured-intensity weights, retaining invalid fits.
 - Reuse alignment beam-center metadata without confusing it with R/Q orientation.
 - Compare detector components with components along verified real directions.
-- Inspect match counts, fit statuses, conditioning, residuals, and equal-aspect
-  transformed-reference overlays.
+- Inspect directional support and leave-one-pair-out sensitivity; store
+  [quality criteria](../guides/peaks-and-strain.md#screen-fits-and-estimate-sensitivity)
+  and accepted positions separately from the original component maps.
+- Inspect match counts, fit statuses, conditioning and residuals with
+  `plot_diagnostics()`. Use `plot_matches(index)` to examine the successful
+  fit with the largest relative residual at equal aspect ratio.
 - Check exact noiseless tensor recovery and pixel/calibrated-coordinate
   equivalence, then export maps with their reporting-frame metadata.
 

@@ -44,8 +44,9 @@ hexagons, so its additional spot locations do not establish another phase.
 Fresh-kernel execution checks direct NumPy detector sums, equivalent pixel
 and calibrated inputs, disk unions without double-counting, signed-mask
 differences, unchanged original counts, and disk/in-memory agreement. Numeric
-weights are not automatically normalized. The source's midpoint defines the
-Cartesian annulus origin; an experimental beam center must be verified.
+weights are not automatically normalized. Annuli use the current beam center
+when available, otherwise the geometric midpoint. They include the inner
+edge and exclude the outer edge by default; adjacent rings do not overlap.
 
 All display transforms affect figures only. Detector preview tint marks
 nonzero support, not numeric weight magnitude/sign. The notebook plots soft

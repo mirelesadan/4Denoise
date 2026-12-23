@@ -52,13 +52,17 @@ class AnalysisModuleBoundaryTests(unittest.TestCase):
         self.assertNotIn('_DenoiseEngine', definitions)
 
     def test_standalone_imports_do_not_import_public_facade(self):
-        for name in ('fourdenoise_denoising', 'fourdenoise_views'):
+        for name in ('fourdenoise_denoising', 'fourdenoise_views', 'fourdenoise_alignment',
+                     'fourdenoise_diagnostics',
+                     'fourdenoise_history',
+                     'fourdenoise_axes', 'fourdenoise_braggness', 'fourdenoise_intensity',
+                     'fourdenoise_strain'):
             script = (
                 f'import {name}; import sys; '
                 'assert "fourdenoise" not in sys.modules; '
                 'assert "sklearn" not in sys.modules'
             )
-            if name == 'fourdenoise_views':
+            if name != 'fourdenoise_denoising':
                 script += '; assert "tensorly" not in sys.modules; assert "cv2" not in sys.modules'
             with self.subTest(module=name):
                 result = subprocess.run(
@@ -66,6 +70,17 @@ class AnalysisModuleBoundaryTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=60,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_header_and_array_use_do_not_import_clustering_or_numba(self):
+        script = (
+            'import sys, numpy as np; from fourdenoise import HyperData; '
+            'scan = HyperData(np.zeros((2, 3, 4, 5))); '
+            'assert scan.axis_names == ("Ry", "Rx", "Ky", "Kx"); '
+            'assert "numba" not in sys.modules; assert "sklearn" not in sys.modules'
+        )
+        result = subprocess.run([sys.executable, '-B', '-c', script], cwd=ROOT,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_array_kernels_need_no_hyperdata_factory(self):
         data = np.arange(3 * 4 * 5, dtype=float).reshape(3, 4, 5)

@@ -21,6 +21,55 @@ class HyperPeakFastPathTests(unittest.TestCase):
         self.reference = np.array([[8.0, 9.0], [23.0, 27.0]])
         self.radii = np.array([3.0, 4.0])
 
+    def test_shared_lists_and_dense_local_tables_preserve_peak_order(self):
+        for values in (self.data, self.data.reshape(4, 33, 39)):
+            data = fd.HyperData(values)
+            coords = np.broadcast_to(self.reference, data.scan_shape + (2, 2)).copy()
+            coords[0] += (2, -1)
+            shared = data.get_centers(2, self.reference.tolist(), progress=False)
+            refined = data.get_centers(2, coords, progress=False)
+            direct = data.get_intensities(2, ref_coords=coords, progress=False)
+            common = data.get_intensities(2, centers=self.reference, progress=False)
+            for index in np.ndindex(data.scan_shape):
+                dp = fd.ReciprocalSpace(values[index])
+                np.testing.assert_allclose(shared[index], dp.get_centers(2, self.reference.tolist()))
+                np.testing.assert_allclose(refined[index], dp.get_centers(2, coords[index]))
+                np.testing.assert_allclose(direct[index], dp.get_intensities(2, centers=refined[index]))
+                np.testing.assert_allclose(common[index], dp.get_intensities(2, centers=self.reference))
+
+    def test_empty_or_missing_spots_are_not_silently_moved_to_zero(self):
+        data = fd.HyperData(np.zeros((2, 17, 19)))
+        data.array[0, 3, 5] = 70
+        locations = [(3, 5), (12, 8), (np.nan, 4)]
+        with np.errstate(all='raise'):
+            found = data.get_centers(2, locations, progress=False)
+            areas = data.get_intensities(2, centers=found, compute_resBg=True,
+                                         r_spots=(3, 4), progress=False)
+            empty = data.get_centers(2, [[], []], progress=False)
+            self.assertTrue(np.isnan(data.get_dp(1).get_residualBg([], (1, 3), 'rings_mean')))
+        np.testing.assert_allclose(found[0, 0], (3, 5))
+        self.assertTrue(np.isnan(found[0, 1:]).all())
+        np.testing.assert_allclose(areas, [[70, np.nan, np.nan], [np.nan] * 3])
+        self.assertEqual([entry.shape for entry in empty], [(0, 2)] * 2)
+
+    def test_peak_inputs_require_cartesian_detector_windows(self):
+        scan = fd.HyperData(self.data)
+        for data in (scan.unfold(domain='reciprocal'), scan.to_polar(progress=False)):
+            for call in (
+                lambda: data.get_centers(2, self.reference),
+                lambda: data.get_intensities(2, centers=self.reference),
+                lambda: data.get_residualBg(centers=self.reference, r_spots=(1, 2)),
+                lambda: data.apply_mask(2, 5),
+            ):
+                with self.assertRaisesRegex(ValueError, 'unfolded axes|Cartesian'):
+                    call()
+        with self.assertRaisesRegex(TypeError, 'boolean'):
+            scan.get_centers(2, self.reference, real_mask=np.ones((2, 2)))
+        with self.assertRaisesRegex(ValueError, 'scan shape'):
+            scan.get_intensities(2, centers=np.zeros((3, 2, 4, 2)))
+        with self.assertRaisesRegex(ValueError, 'finite and positive'):
+            scan.get_centers(np.nan, self.reference, progress=False)
+
     def test_four_dimensional_fixed_peaks_and_mask(self):
         dataset = fd.HyperData(self.data)
         real_mask = np.array([[True, False], [True, True]])

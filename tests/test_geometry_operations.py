@@ -56,7 +56,7 @@ class GeometryOperationTests(unittest.TestCase):
     def test_image_center_rotation_maps_stored_beam_center_and_radius(self):
         beam = fd._center_beam_metadata_from_pixels(1, (2, 4), (7, 9))
         data = fd.HyperData(np.zeros((1, 7, 9)), center_beam_metadata=beam)
-        result = data.rotate_dps(90, order=0)
+        result = data.rotate_dps(90, order=0, center='midpoint')
         self.assertEqual(result.pattern_shape, (9, 7))
         np.testing.assert_allclose(result.center_beam_metadata['center_px'], (4, 2), atol=1e-12)
         self.assertEqual(result.center_beam_metadata['radius_px'], 1)

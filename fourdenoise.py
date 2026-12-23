@@ -28,91 +28,38 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
-from math import hypot, isqrt, prod
-from numbers import Integral
+from math import hypot, prod
+from numbers import Integral, Real
+from pathlib import Path
+import inspect
 
-
-from scipy import ndimage
-from scipy.stats import mode
-import scipy.stats
-from scipy.ndimage import center_of_mass
-from scipy.ndimage import median_filter
-from scipy.ndimage import gaussian_filter
-from scipy.ndimage import uniform_filter
-from scipy.ndimage import label
-from scipy.ndimage import rotate
-from scipy.ndimage import grey_erosion, grey_dilation
-from scipy import io
-from scipy.linalg import polar
-from scipy.fft import fft2, fftshift, ifft2, ifftshift
-from scipy.special import erfc
-from scipy.interpolate import griddata
-from scipy.spatial.distance import cdist
-from scipy.optimize import minimize
-from scipy.optimize import linear_sum_assignment
-from scipy.optimize import curve_fit
-from scipy.ndimage import affine_transform
-from scipy.ndimage import map_coordinates
+import cv2
+from scipy import ndimage, io
+from scipy.ndimage import (
+    affine_transform, center_of_mass, gaussian_filter, grey_dilation,
+    grey_erosion,
+)
+from scipy.fft import fft2, fftshift
+from scipy.optimize import curve_fit, linear_sum_assignment, minimize
 from scipy.signal import fftconvolve
 from scipy.spatial import ConvexHull
 
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as path_effects
-from matplotlib.colors import ListedColormap, Normalize, to_rgba
+from matplotlib.colors import ListedColormap
 from matplotlib.cm import ScalarMappable
-from matplotlib.collections import LineCollection
-from matplotlib.patches import Rectangle
-
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from tqdm import tqdm
-import time
-
-from skimage.measure import profile_line
 from skimage.feature import peak_local_max
 from skimage import transform
-from skimage import feature
-from skimage.restoration import denoise_nl_means, estimate_sigma, denoise_tv_chambolle
-from sklearn.cluster import HDBSCAN, KMeans, MiniBatchKMeans
-from sklearn.decomposition import PCA, IncrementalPCA, MiniBatchNMF
-from sklearn.mixture import GaussianMixture
-from threadpoolctl import threadpool_limits
 
-import cv2
-import inspect
-
-import numba #new
-from numba import jit, prange #new
-
-import tensorly as tl
-from tensorly.tt_matrix import tt_matrix_to_tensor
-from tensorly.tt_tensor import tt_to_tensor
-from tensorly.tenalg import multi_mode_dot
-
-from tensorly.decomposition import constrained_parafac
-from tensorly.decomposition import parafac2 as par2
-from tensorly.decomposition import tensor_ring_als as tr_als
-from tensorly.decomposition import tensor_ring_als_sampled as tr_als_sampled
-from tensorly.decomposition import tensor_train_matrix as tt_mat
-from tensorly.decomposition import tensor_train as tt
-from tensorly.decomposition import non_negative_tucker_hals as nnth
-from tensorly.decomposition import non_negative_tucker as nnt
-from tensorly.decomposition import partial_tucker as partial_tuck
-from tensorly.decomposition import tucker as tuck
-from tensorly.decomposition import randomised_parafac as rand_parafac
-from tensorly.decomposition import non_negative_parafac_hals as nn_parafac_hals
-from tensorly.decomposition import non_negative_parafac as nn_parafac
-from tensorly.decomposition import parafac as par
-from tensorly.decomposition import robust_pca as robust_tensor_pca
-
-from tensorly.decomposition import parafac_power_iteration as parafac_power_iter
-from tensorly.decomposition import symmetric_parafac_power_iteration as sym_parafac_power_iter
-
-from pathlib import Path
 from fourdenoise_denoising import (
     _DenoisingMethods, _DenoiseEngine, _DenoisingMethodContract,
     _DENOISING_METHOD_CONTRACTS,
 )
-from fourdenoise_views import _show_real_space, _show_reciprocal_space
+from fourdenoise_views import (
+    _plot_strain_diagnostics, _plot_strain_matches, _show_real_space, _show_reciprocal_space,
+)
 from fourdenoise_traversals import (
     _row_major_indices,
     _serpentine_indices,
@@ -197,7 +144,13 @@ from fourdenoise_traversals import (
 from fourdenoise_plotting import (
     plot_traversals,
 )
+from fourdenoise_axes import _axis_names, _axis_permutation, _require_pattern_axes, _unfolded_axis_names
+from fourdenoise_alignment import (
+    AlignmentDiagnostics, AlignmentPreview, _Alignment, _com_centers, _preview_alignment,
+)
 from fourdenoise_io import (
+    _hdf5_layout, _is_native_emd, _raw_layout, _validate_raw_dimensions,
+    _MAT_NUMERIC_CLASSES, _format_mat_variable_listing, _mat_layout,
     _HYPERDATA_HDF5_FORMAT,
     _PEAK_SCAN_HDF5_FORMAT,
     _HYPERDATA_HDF5_VERSION,
@@ -211,6 +164,8 @@ from fourdenoise_io import (
     _migrate_hyperdata_metadata,
     _load_hyperdata_hdf5,
     _format_hdf5_dataset_listing,
+    _emd_string, _is_py4dstem_cube, _emd_scalar,
+    _py4dstem_calibration, _py4dstem_metadata,
     _select_hdf5_dataset,
     _read_hdf5_file,
 )
@@ -218,13 +173,28 @@ from typing import Union, Sequence, Tuple
 from fourdenoise_reductions import (
     _get_dp_array,
 )
-from fourdenoise_resampling import _normalize_resize_shape, _resize_array, _resize_plan, _resize_spec
-from fourdenoise_strain import _StrainFitEngine, _match_peak_candidates, _validate_matching_parameters
+from fourdenoise_resampling import (
+    _interpolation_dtype, _normalize_resize_shape, _resample_patterns,
+    _resize_array, _resize_plan, _resize_spec,
+)
+from fourdenoise_strain import (
+    _PeakSelection, _StrainFitEngine, _match_peak_candidates, _mean_peak_coordinate,
+    _directional_support, _jackknife_fit, _strain_components, _validate_matching_parameters,
+)
 from fourdenoise_streaming import _stream_transform
+from fourdenoise_intensity import (
+    _clip_mask, _fill_dtype, _rescale_intensity, _validate_intensity,
+)
 from fourdenoise_sources import DiffractionSource, _open_diffraction_source
-from fourdenoise_peaks import PeakScanResult, _validate_peak_options
-from fourdenoise_geometry import _polar_spec
-from fourdenoise_detectors import _virtual_image
+from fourdenoise_history import _encode_history, _history_calibration, _history_copy, _initial_history, _record
+from fourdenoise_peaks import (
+    PeakDiagnostics, PeakScanResult, _map_peak_tables, _peak_layout, _validate_peak_options,
+    _detect_scan_peaks, _finite_peak_scalar, _new_peak_scan, _peak_entry,
+    _peak_scan_metadata, _peak_scan_options,
+)
+from fourdenoise_geometry import _full_turn, _polar_origin_beam, _polar_spec, _reconstructed_beam
+from fourdenoise_detectors import _detector_scale, _virtual_image
+from fourdenoise_braggness import _braggness_pattern, _get_braggness
 from fourdenoise_rosetta import unpack_reader_metadata
 from fourdenoise_metadata import (
     _acquisition_summary,
@@ -242,10 +212,16 @@ from fourdenoise_rq import (
 )
 from fourdenoise_geometry import (
     _center_beam_metadata_from_pixels,
+    _recalibrated_beam,
+    _recalibrated_origin,
     _resampled_center_beam_metadata,
     _resized_data_metadata,
     _transform_geometry,
     _beam_center_pixels,
+    _rotation_plan,
+    _annulus_mask,
+    _snap_pixel_indices,
+    _cartesian_annulus,
     _calibrated_center_to_pixels,
     _center_to_calibrated,
     _normalize_real_origin,
@@ -255,6 +231,8 @@ from fourdenoise_geometry import (
     _parse_real_selection,
     _polar_grid,
     _reciprocal_crop_shape,
+    _format_real_unit_text,
+    _format_reciprocal_unit_text,
     _real_spacing_pair,
     _resampled_cepstral_metadata,
     _resampled_polar_metadata,
@@ -325,14 +303,14 @@ def _resolve_center_beam_parameters(shape, metadata=None, *, radius=None,
         if 'radius_px' in metadata:
             radius_px = float(metadata['radius_px'])
         elif 'radius_calibrated' in metadata:
-            metadata_factor = metadata.get('conv_factor', factor)
+            metadata_factor = metadata.get('conv_factor', conv_factor)
             if metadata_factor is None:
                 raise ValueError(
                     "center_beam_metadata stores radius_calibrated but no "
                     "conv_factor, and this object has no reciprocal-space "
                     "calibration."
                 )
-            radius_px = float(metadata['radius_calibrated']) / float(metadata_factor)
+            radius_px = float(_snap_pixel_indices(float(metadata['radius_calibrated']) / float(metadata_factor)))
         else:
             raise ValueError(
                 "No direct-beam radius was provided and no "
@@ -342,42 +320,19 @@ def _resolve_center_beam_parameters(shape, metadata=None, *, radius=None,
     else:
         radius_px = float(radius)
         if unit_mode == 'calibrated':
-            radius_px /= float(factor)
+            radius_px = float(_snap_pixel_indices(radius_px / float(factor)))
 
     if not np.isfinite(radius_px) or radius_px <= 0:
         raise ValueError("Direct-beam radius must be positive and finite.")
 
-    center_source = 'explicit'
-    if center is None:
-        center_source = 'metadata'
-        if 'center_px' in metadata:
-            center_px = _validate_center_pair(metadata['center_px'], 'center_px')
-        elif 'center_calibrated' in metadata:
-            metadata_factor = metadata.get('conv_factor', factor)
-            if metadata_factor is None:
-                raise ValueError(
-                    "center_beam_metadata stores center_calibrated but no "
-                    "conv_factor, and this object has no reciprocal-space "
-                    "calibration."
-                )
-            center_px = _calibrated_center_to_pixels(
-                metadata['center_calibrated'],
-                metadata_factor,
-                shape,
-            )
-        else:
-            center_source = 'geometric_center'
-            center_px = ((shape[0] - 1) / 2.0, (shape[1] - 1) / 2.0)
+    if center is None or isinstance(center, str):
+        center_px, key = _beam_center_pixels(shape, metadata, conv_factor, center=center)
+        center_source = 'geometric_center' if key == 'image midpoint' else 'metadata'
     else:
-        center_pair = _validate_center_pair(center, 'center')
+        center_source = 'explicit'
+        center_px = _validate_center_pair(center, 'center')
         if unit_mode == 'calibrated':
-            center_px = _calibrated_center_to_pixels(
-                center_pair,
-                factor,
-                shape,
-            )
-        else:
-            center_px = center_pair
+            center_px = _calibrated_center_to_pixels(center_px, factor, shape)
 
     if not np.all(np.isfinite(center_px)):
         raise ValueError("Direct-beam center could not be resolved to pixels.")
@@ -412,82 +367,8 @@ def _resolve_center_beam_parameters(shape, metadata=None, *, radius=None,
 #TODO: read EMD file data
 #TODO: combine with RosettaSciIO
 
-def _validate_raw_dimensions(value, name, allowed_lengths):
-    """Normalize user-specified raw dimensions without silently rounding."""
-    try:
-        dimensions = tuple(value)
-    except TypeError as exc:
-        raise ValueError(
-            f"{name} must contain {allowed_lengths} positive integer dimensions."
-        ) from exc
-    if (
-        len(dimensions) not in allowed_lengths
-        or any(
-            not isinstance(size, Integral)
-            or isinstance(size, (bool, np.bool_))
-            or size <= 0
-            for size in dimensions
-        )
-    ):
-        raise ValueError(
-            f"{name} must contain {allowed_lengths} positive integer dimensions."
-        )
-    return tuple(map(int, dimensions))
-
-
-def read_4D(fname, dp_dims=(128, 130), trim_dims=(128, 128),
-            trim_meta=None, clip=False, hdf5_dataset=None, repair_nans=False,
-            raw_shape=None, raw_dtype=np.float32, raw_order='C',
-            mat_variable=None):
-    """
-    Read array data from a .raw, .mat, .npy, .h5, .hdf5, or .hdf file.
-    
-    Function written by Chuqiao Shi (2022)
-    See on GitHub: Chuqiao2333/Hierarchical_Clustering
-    
-    Modified by Adan J Mireles (April, 2024)
-    - Addition of 'dp_dims', 'trim_dims', and 'trim_meta'
-    - Modified 'print' statement
-    
-    Parameters
-    ----------
-    fname : str or pathlib.Path
-        Path to the input file.
-    hdf5_dataset : str or pathlib.Path or None, optional
-        HDF5 dataset path to load. Generic HDF5 files containing exactly one
-        numeric multidimensional dataset are selected automatically. This
-        argument is required when a file contains multiple candidates.
-    mat_variable : str or pathlib.Path or None, optional
-        Name of a numeric array in a MATLAB ``.mat`` file. For MATLAB v7.3
-        (HDF5) files, a nested dataset path is also accepted. When omitted,
-        the only numeric array with at least two dimensions is selected;
-        multiple candidates require an explicit choice.
-    raw_shape : tuple of 2 to 4 ints or None, optional
-        Full shape stored in a raw file, in array axis order. For 4D-STEM,
-        specify ``(Ry, Rx, Ky, Kx)``. If omitted, the legacy EMPAD layout
-        uses ``dp_dims`` and requires a square scan grid.
-    raw_dtype : numpy dtype, optional
-        Stored raw scalar type, including byte order (for example ``'>u2'``).
-        Defaults to float32. Used only for ``.raw`` files.
-    raw_order : {'C', 'F'}, optional
-        Storage order of raw values. Defaults to NumPy row-major order.
-    trim_meta : bool or None, optional
-        Crop the raw detector axes to ``trim_dims``. None keeps the historical
-        crop for inferred EMPAD layouts and disables it for explicit
-        ``raw_shape``, so an explicit shape is loaded without hidden trimming.
-    clip : bool, optional
-        Replace values below 1 with 1. Disabled by default to preserve raw
-        detector counts, including zeros and negative values.
-    repair_nans : bool, optional
-        Replace patterns containing NaNs with neighbor averages (or replace
-        NaNs with zero for 2D images). Disabled by default.
-
-    Return:
-        dp : numpy array
-        
-    Function modified by Adan Mireles to make '.mat' file reading more general (July 2024)
-    """
-
+def _prepare_loaded_array(dp, fname, clip, repair_nans):
+    """Apply optional intensity cleanup consistently to all eager file readers."""
     def _replace_nan_patterns(dp):
         """Replace corrupted 2D patterns in 3D/4D stacks with neighbor averages."""
         if not np.issubdtype(dp.dtype, np.number) or not np.isnan(dp).any():
@@ -535,99 +416,6 @@ def read_4D(fname, dp_dims=(128, 130), trim_dims=(128, 128),
         print('...Done')
         return dp
 
-    # Read 4D data from .raw file
-    fname_end = Path(fname).suffix.lower()
-    if fname_end != '.raw' and raw_shape is not None:
-        raise ValueError("raw_shape applies only to .raw files.")
-    if fname_end != '.mat' and mat_variable is not None:
-        raise ValueError("mat_variable applies only to .mat files.")
-
-    if fname_end == '.raw':
-        try:
-            dtype = np.dtype(raw_dtype)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid raw_dtype {raw_dtype!r}.") from exc
-        if dtype.kind not in 'biufc':
-            raise ValueError("raw_dtype must be a numeric or boolean dtype.")
-        if raw_order not in ('C', 'F'):
-            raise ValueError("raw_order must be 'C' or 'F'.")
-        if trim_meta is not None and not isinstance(trim_meta, (bool, np.bool_)):
-            raise ValueError("trim_meta must be a boolean or None.")
-
-        explicit_raw_shape = raw_shape is not None
-        if explicit_raw_shape:
-            raw_shape = _validate_raw_dimensions(
-                raw_shape, 'raw_shape', (2, 3, 4),
-            )
-        else:
-            columns, rows = _validate_raw_dimensions(dp_dims, 'dp_dims', (2,))
-
-        file_size = Path(fname).stat().st_size
-        if file_size % dtype.itemsize:
-            raise ValueError(
-                f"Raw file has {file_size} bytes, not a multiple of "
-                f"raw_dtype item size {dtype.itemsize}."
-            )
-        if raw_shape is None:
-            frame_elements = rows * columns
-            n_elements = file_size // dtype.itemsize
-            if n_elements % frame_elements:
-                raise ValueError(
-                    "Raw file size is not divisible by dp_dims; specify the "
-                    "correct dp_dims or raw_shape."
-                )
-            n_patterns = n_elements // frame_elements
-            scan_side = isqrt(n_patterns)
-            if scan_side == 0 or scan_side * scan_side != n_patterns:
-                raise ValueError(
-                    "Raw scan is not square; specify raw_shape=(Ry, Rx, Ky, Kx)."
-                )
-            raw_shape = (scan_side, scan_side, rows, columns)
-
-        expected_size = prod(raw_shape) * dtype.itemsize
-        if file_size != expected_size:
-            raise ValueError(
-                f"Raw file has {file_size} bytes but raw_shape={raw_shape} "
-                f"and raw_dtype={dtype} require {expected_size} bytes."
-            )
-
-        dp = np.fromfile(fname, dtype=dtype).reshape(raw_shape, order=raw_order)
-
-        if trim_meta is None:
-            trim_meta = False
-            if not explicit_raw_shape:
-                trim_dims = _validate_raw_dimensions(trim_dims, 'trim_dims', (2,))
-                trim_meta = all(
-                    size <= limit for size, limit in zip(trim_dims, dp.shape[-2:])
-                )
-        if trim_meta:
-            trim_dims = _validate_raw_dimensions(trim_dims, 'trim_dims', (2,))
-            if any(size > limit for size, limit in zip(trim_dims, dp.shape[-2:])):
-                raise ValueError(
-                    "trim_dims must contain two positive sizes no larger than "
-                    f"the raw detector shape {dp.shape[-2:]}."
-                )
-            dp = dp[..., :trim_dims[0], :trim_dims[1]]
-
-    elif fname_end == '.mat':
-        if hdf5_dataset is not None:
-            raise ValueError(
-                "Use mat_variable, not hdf5_dataset, to select .mat data."
-            )
-        dp = _read_mat_file(fname, mat_variable=mat_variable)
-        
-    elif fname_end == '.npy':
-        dp = np.load(fname)
-
-    elif fname_end in {'.h5', '.hdf5', '.hdf'}:
-        dp = _read_hdf5_file(fname, dataset_path=hdf5_dataset)
-        
-    else:
-        raise ValueError(
-            "This function supports .mat, .raw, .npy, .h5, .hdf5, and .hdf "
-            "files."
-        )
-
     if dp is None:
         raise ValueError(f"Could not read data from '{fname}'.")
 
@@ -644,21 +432,103 @@ def read_4D(fname, dp_dims=(128, 130), trim_dims=(128, 128),
 
     return dp
 
-_MAT_NUMERIC_CLASSES = frozenset({
-    'double', 'single', 'int8', 'uint8', 'int16', 'uint16',
-    'int32', 'uint32', 'int64', 'uint64', 'logical',
-})
 
+def read_4D(fname, dp_dims=(128, 130), trim_dims=(128, 128),
+            trim_meta=None, clip=False, hdf5_dataset=None, repair_nans=False,
+            raw_shape=None, raw_dtype=np.float32, raw_order='C',
+            mat_variable=None, axis_order=None):
+    """
+    Read array data from a .raw, .mat, .npy, .h5, .hdf5, or .hdf file.
+    
+    Function written by Chuqiao Shi (2022)
+    See on GitHub: Chuqiao2333/Hierarchical_Clustering
+    
+    Modified by Adan J Mireles (April, 2024)
+    - Addition of 'dp_dims', 'trim_dims', and 'trim_meta'
+    - Modified 'print' statement
+    
+    Parameters
+    ----------
+    fname : str or pathlib.Path
+        Path to the input file.
+    hdf5_dataset : str or pathlib.Path or None, optional
+        HDF5 dataset path to load. A uniquely tagged py4DSTEM EMD DataCube
+        is selected automatically. Generic HDF5 requires a unique numeric
+        multidimensional dataset or an explicit path.
+    axis_order : sequence of int or None
+        Source indices in ``(Ry, Rx, Ky, Kx)`` order for HDF5 and NumPy files.
+        Tagged HDF5 axes are inferred when unambiguous. Unlabeled files
+        retain storage order. Use the identity permutation to force it.
+    mat_variable : str or pathlib.Path or None, optional
+        Name of a numeric array in a MATLAB ``.mat`` file. For MATLAB v7.3
+        (HDF5) files, a nested dataset path is also accepted. When omitted,
+        the only numeric array with at least two dimensions is selected;
+        multiple candidates require an explicit choice.
+    raw_shape : tuple of 2 to 4 ints or None, optional
+        Full shape stored in a raw file, in array axis order. For 4D-STEM,
+        specify ``(Ry, Rx, Ky, Kx)``. If omitted, the legacy EMPAD layout
+        uses ``dp_dims`` and requires a square scan grid.
+    raw_dtype : numpy dtype, optional
+        Stored raw scalar type, including byte order (for example ``'>u2'``).
+        Defaults to float32. Used only for ``.raw`` files.
+    raw_order : {'C', 'F'}, optional
+        Storage order of raw values. Defaults to NumPy row-major order.
+    trim_meta : bool or None, optional
+        Crop the raw detector axes to ``trim_dims``. None keeps the historical
+        crop for inferred EMPAD layouts and disables it for explicit
+        ``raw_shape``, so an explicit shape is loaded without hidden trimming.
+    clip : bool, optional
+        Replace values below 1 with 1. Disabled by default to preserve raw
+        detector counts, including zeros and negative values.
+    repair_nans : bool, optional
+        Replace patterns containing NaNs with neighbor averages (or replace
+        NaNs with zero for 2D images). Disabled by default.
 
-def _format_mat_variable_listing(variables):
-    """List MATLAB variables without loading their array contents."""
-    if not variables:
-        return '  (no variables found)'
-    return '\n'.join(
-        f'  {name}: shape={shape}, class={matlab_class}'
-        for name, shape, matlab_class in variables
-    )
+    Return:
+        dp : numpy array
+        
+    Function modified by Adan Mireles to make '.mat' file reading more general (July 2024)
+    """
 
+    # Read 4D data from .raw file
+    fname_end = Path(fname).suffix.lower()
+    if axis_order is not None and fname_end not in ('.npy', '.h5', '.hdf5', '.hdf', '.emd'):
+        raise ValueError('axis_order applies only to native NumPy and HDF5 files.')
+    if fname_end != '.raw' and raw_shape is not None:
+        raise ValueError("raw_shape applies only to .raw files.")
+    if fname_end != '.mat' and mat_variable is not None:
+        raise ValueError("mat_variable applies only to .mat files.")
+
+    if fname_end == '.raw':
+        dtype, stored, shape = _raw_layout(
+            fname, raw_shape, raw_dtype, raw_order, trim_meta, trim_dims, dp_dims,
+        )
+        dp = np.fromfile(fname, dtype=dtype).reshape(stored, order=raw_order)
+        if stored != shape:
+            dp = dp[..., :shape[-2], :shape[-1]]
+
+    elif fname_end == '.mat':
+        if hdf5_dataset is not None:
+            raise ValueError(
+                "Use mat_variable, not hdf5_dataset, to select .mat data."
+            )
+        dp = _read_mat_file(fname, mat_variable=mat_variable)
+        
+    elif fname_end == '.npy':
+        dp = np.load(fname, allow_pickle=False)
+        if axis_order is not None:
+            dp = dp.transpose(_axis_permutation(dp.ndim, axis_order))
+
+    elif fname_end in {'.h5', '.hdf5', '.hdf', '.emd'}:
+        dp = _read_hdf5_file(fname, dataset_path=hdf5_dataset, axis_order=axis_order)
+        
+    else:
+        raise ValueError(
+            "This function supports .mat, .raw, .npy, .h5, .hdf5, and .hdf "
+            "files."
+        )
+
+    return _prepare_loaded_array(dp, fname, clip, repair_nans)
 
 def _read_mat_file(filename, mat_variable=None):
     """Load one numeric 2D+ MATLAB variable, with explicit ambiguity handling.
@@ -674,61 +544,7 @@ def _read_mat_file(filename, mat_variable=None):
     if h5py.is_hdf5(path):
         return _read_mat_file_h5py(path, mat_variable=mat_variable)
 
-    if mat_variable is not None:
-        if not isinstance(mat_variable, (str, Path)):
-            raise TypeError("mat_variable must be a string or pathlib.Path.")
-        mat_variable = str(mat_variable)
-        if not mat_variable:
-            raise ValueError("mat_variable must name a MATLAB variable.")
-
-    try:
-        variables = io.whosmat(str(path))
-    except NotImplementedError:
-        return _read_mat_file_h5py(path, mat_variable=mat_variable)
-    except Exception as exc:
-        raise ValueError(
-            f"Could not inspect '{path}' as a MATLAB MAT file: {exc}"
-        ) from exc
-
-    candidates = [
-        info for info in variables
-        if len(info[1]) >= 2 and info[2] in _MAT_NUMERIC_CLASSES
-    ]
-    if mat_variable is None:
-        if not candidates:
-            raise ValueError(
-                f"No numeric array with at least 2 dimensions was found in "
-                f"'{path}'.\nAvailable variables:\n"
-                f"{_format_mat_variable_listing(variables)}"
-            )
-        if len(candidates) > 1:
-            raise ValueError(
-                f"{len(candidates)} numeric multidimensional variables were "
-                f"found in '{path}'. Select one with "
-                "HyperData(filename, mat_variable='name').\n"
-                f"Candidate variables:\n{_format_mat_variable_listing(candidates)}"
-            )
-        mat_variable = candidates[0][0]
-    else:
-        selected = next(
-            (info for info in variables if info[0] == mat_variable), None
-        )
-        if selected is None:
-            raise KeyError(
-                f"MATLAB variable '{mat_variable}' was not found in "
-                f"'{path}'.\nAvailable variables:\n"
-                f"{_format_mat_variable_listing(variables)}"
-            )
-        if selected[2] not in _MAT_NUMERIC_CLASSES:
-            raise TypeError(
-                f"MATLAB variable '{mat_variable}' has non-numeric class "
-                f"{selected[2]!r}."
-            )
-        if len(selected[1]) < 2:
-            raise ValueError(
-                f"MATLAB variable '{mat_variable}' has fewer than 2 dimensions."
-            )
-
+    mat_variable, _, _ = _mat_layout(path, mat_variable)
     try:
         data = io.loadmat(str(path), variable_names=[mat_variable])[mat_variable]
     except Exception as exc:
@@ -1140,9 +956,9 @@ def plot_centers_of_mass_with_histograms(centers_data, colors, labels=None, draw
 
     # Create the main plot
     fig = plt.figure(figsize=(9, 9))
-    ax_scatter = plt.axes([0.1, 0.1, 0.65, 0.65])
-    ax_histx = plt.axes([0.1, 0.75, 0.65, hist_height], sharex=ax_scatter)
-    ax_histy = plt.axes([0.75, 0.1, hist_height, 0.65], sharey=ax_scatter)
+    ax_scatter = fig.add_axes([0.1, 0.1, 0.65, 0.65])
+    ax_histx = fig.add_axes([0.1, 0.75, 0.65, hist_height], sharex=ax_scatter)
+    ax_histy = fig.add_axes([0.75, 0.1, hist_height, 0.65], sharey=ax_scatter)
 
     # Disable labels on histogram to prevent overlap
     plt.setp(ax_histx.get_xticklabels(), visible=False)
@@ -1632,17 +1448,16 @@ def reconFromGradDir(grad_x, grad_y, im_height=None, plot=True):
     # Coordinates
     im_size = grad_x.shape
     N = tuple(s * padding for s in im_size)
-    qxa, qya = makeFourierCoords(N, 1)
-    q2a = qxa**2 + qya**2
+    ky_grid, kx_grid = makeFourierCoords(N, 1)
+    q2a = ky_grid**2 + kx_grid**2
 
     # Operators
-    q2inv = np.reciprocal(q2a)
-    q2inv[0, 0] = 0
+    q2inv = np.divide(1, q2a, out=np.zeros_like(q2a), where=q2a > 0)
     qFilt = np.exp(q2a / (-2 * qMax**2))
     if qMin > 0:
         qFilt = qFilt * (1 - np.exp(q2a / (-2 * qMin**2)))
-    qxOp = (-1j / 4) * qxa * q2inv * qFilt
-    qyOp = (-1j / 4) * qya * q2inv * qFilt
+    ky_operator = (-1j / 4) * ky_grid * q2inv * qFilt
+    kx_operator = (-1j / 4) * kx_grid * q2inv * qFilt
 
     # Normalize the gradients
     grad_x = grad_x - np.median(grad_x)
@@ -1670,8 +1485,8 @@ def reconFromGradDir(grad_x, grad_y, im_height=None, plot=True):
         grad_y_recon[mask_inv] = 0
 
         recon_update = np.fft.ifft2(
-            np.fft.fft2(grad_x_recon) * qxOp +
-            np.fft.fft2(grad_y_recon) * qyOp
+            np.fft.fft2(grad_x_recon) * ky_operator +
+            np.fft.fft2(grad_y_recon) * kx_operator
         ).real
 
         recon_height -= step_size * recon_update
@@ -1703,14 +1518,11 @@ def reconFromGradDir(grad_x, grad_y, im_height=None, plot=True):
     return recon_height
 
 def makeFourierCoords(size, spacing):
-    """
-    This function is based on MATLAB code written by Colin Ophus (MM/YYYY).
-    """
-    nx, ny = size
-    qx = np.fft.fftfreq(nx, spacing)
-    qy = np.fft.fftfreq(ny, spacing)
-    qxa, qya = np.meshgrid(qx, qy, indexing='ij')
-    return qxa, qya
+    """Return ``(Ky, Kx)`` FFT frequency grids for a ``(Ny, Nx)`` image."""
+    ny, nx = size
+    ky = np.fft.fftfreq(ny, spacing)
+    kx = np.fft.fftfreq(nx, spacing)
+    return tuple(np.meshgrid(ky, kx, indexing='ij'))
 
 def fix_tilt_and_height(height_map, y_bds, x_bds):
     """
@@ -2112,7 +1924,7 @@ def filter_and_split_cluster_map(cluster_map: np.ndarray, min_size: int = 10) ->
         mask_lab = (cluster_map == lab)
         if not mask_lab.any():
             continue
-        comp_lab, num_comp = label(mask_lab)  # default 4-connectivity
+        comp_lab, num_comp = ndimage.label(mask_lab)  # default 4-connectivity
         for comp_idx in range(1, num_comp + 1):
             comp_mask = (comp_lab == comp_idx)
             comp_size = int(comp_mask.sum())
@@ -2894,6 +2706,8 @@ def combine_strain_maps(strain_maps: np.ndarray,
 def _peak_radii(r, num_peaks):
     """Return one integration radius per peak without changing the input."""
     radii = np.asarray(r, dtype=float)
+    if not np.isfinite(radii).all() or np.any(radii <= 0):
+        raise ValueError('Peak radii must be finite and positive.')
     if radii.ndim == 0:
         return np.full(num_peaks, radii.item())
     if radii.shape != (num_peaks,):
@@ -2901,13 +2715,32 @@ def _peak_radii(r, num_peaks):
     return radii
 
 
+def _peak_pixels(values):
+    """Check one table, allowing empty detections to pass through the scan."""
+    coords = np.asarray(values)
+    if coords.ndim == 1 and not coords.size:
+        return np.empty((0, 2))
+    if coords.ndim != 2 or coords.shape[1] != 2 or coords.dtype.kind not in 'iuf':
+        raise ValueError('Supply (n_peaks, 2) pixel coordinates in (Ky, Kx) order.')
+    return coords
+
+
+@lru_cache(maxsize=32)
+def _spot_window(radius):
+    """Cache only small immutable windows common to many scan positions."""
+    half = int(np.ceil(radius * 2)) // 2
+    mask = circular_mask(half, half, radius)
+    axis = np.arange(len(mask), dtype=float)
+    mask.setflags(write=False)
+    axis.setflags(write=False)
+    return half, mask, axis
+
+
 def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
     """Refine one peak in a local zero-padded window of a 2D array."""
     pad_width = int(np.ceil(r))
     ky_padded, kx_padded = ky + pad_width, kx + pad_width
-    area_size = int(np.ceil(r * 2))
-    half = area_size // 2
-    mask = circular_mask(half, half, r)
+    half, mask, axis = _spot_window(r) if r <= 64 else _spot_window.__wrapped__(r)
 
     ymin, ymax = int(ky_padded - half), int(ky_padded + half) + 1
     xmin, xmax = int(kx_padded - half), int(kx_padded + half) + 1
@@ -2937,10 +2770,15 @@ def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
     if spot_data.shape != mask.shape:
         side = min(*spot_data.shape, *mask.shape)
         spot_data, mask = spot_data[:side, :side], mask[:side, :side]
+        axis = axis[:side]
     masked_spot_data = spot_data * mask
 
     if method == 'CoM':
-        com_y, com_x = center_of_mass(masked_spot_data)
+        mass = masked_spot_data.sum()
+        if mass == 0:
+            return np.nan, np.nan
+        com_y = (masked_spot_data * axis[:, None]).sum() / mass
+        com_x = (masked_spot_data * axis).sum() / mass
     elif method == 'gaussian':
         com_y, com_x = fit_gaussian_2d(masked_spot_data)
     elif method == 'elliptical_gaussian':
@@ -2964,11 +2802,11 @@ def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
 
 def _peak_centers_from_array(array, r, ref_coords, method='CoM', show=False):
     """Refine all reference peaks in one 2D diffraction pattern."""
-    ref_coords = np.asarray(ref_coords)
+    ref_coords = _peak_pixels(ref_coords)
     num_peaks = len(ref_coords)
     radii = _peak_radii(r, num_peaks)
-    centers = np.zeros((num_peaks, 2))
-    for j in range(num_peaks):
+    centers = np.full((num_peaks, 2), np.nan)
+    for j in np.flatnonzero(np.isfinite(ref_coords).all(axis=1)):
         centers[j] = _spot_center_from_array(
             array, ref_coords[j, 0], ref_coords[j, 1],
             radii[j] + 1e-10, method, show,
@@ -2978,12 +2816,16 @@ def _peak_centers_from_array(array, r, ref_coords, method='CoM', show=False):
 
 def _peak_intensities_from_array(array, r, centers, return_pixel_counts=False):
     """Integrate local circular windows, optionally counting included pixels."""
+    centers = _peak_pixels(centers)
     num_peaks = len(centers)
     radii = _peak_radii(r, num_peaks)
     ints = np.zeros(num_peaks)
     pixel_counts = np.zeros(num_peaks, dtype=int) if return_pixel_counts else None
     for int_idx, radius in enumerate(radii):
         cy, cx = centers[int_idx]
+        if not (np.isfinite(cy) and np.isfinite(cx)):
+            ints[int_idx] = np.nan
+            continue
         y0 = max(0, min(array.shape[0], round(cy - (radius + 0.5))))
         y1 = max(0, min(array.shape[0], max(
             round(cy + (radius + 0.5)), int(np.floor(cy + radius + 1e-10)) + 1,
@@ -2995,7 +2837,8 @@ def _peak_intensities_from_array(array, r, centers, return_pixel_counts=False):
         if y0 >= y1 or x0 >= x1:
             continue
 
-        yy, xx = np.ogrid[y0:y1, x0:x1]
+        yy = np.arange(y0, y1)[:, None]
+        xx = np.arange(x0, x1)
         local_mask = (yy - cy)**2 + (xx - cx)**2 <= (radius + 1e-10)**2
         ints[int_idx] = np.sum(array[y0:y1, x0:x1] * local_mask)
         if return_pixel_counts:
@@ -3021,17 +2864,34 @@ class StrainResult:
     ``return_transform=True``, the diagnostics dictionary is item five.
 
     ``output_frame='reciprocal'`` reports detector directions. Its default
-    ``basis_angle_deg=0`` assigns ``exx`` to kx and ``eyy`` to ky, preserving
-    the input peak-coordinate shear/rotation conventions. The manual angle
-    changes this reporting basis without moving scan pixels.
+    ``basis_angle_deg=0`` assigns ``exx`` to Kx and ``eyy`` to Ky. Pixel
+    rows point down, calibrated Ky points up. Both give the same physical
+    shear and counterclockwise rotation. The manual angle changes this
+    reporting basis without moving scan pixels.
 
     ``output_frame='real'`` uses the stored R/Q orientation to report a
     Cartesian real-space tensor (x right, y up). The strain tensor is
     ``I - U``, with ``U`` the polar stretch in that frame; ``erot`` is positive
     counterclockwise. ``rq_calibration`` records the immutable calibration
-    used, and ``output_basis_matrix`` maps centered input ``(ky, kx)`` vectors
-    to reporting coordinates. ``basis_angle_deg`` is the manual angle only
+    used, and ``output_basis_matrix`` maps centered input ``(Ky, Kx)`` vectors
+    to detector (down, right) or real (right, up) coordinates, without
+    changing their length units. ``basis_angle_deg`` is the manual angle only
     and is zero for real-frame output. Scan layout and fit errors are retained.
+
+    ``matched_fraction`` is retained pairs divided by finite reference rows
+    before matching or intensity filtering. ``angular_coverage`` is one minus
+    the largest angular gap divided by a full turn. ``directional_balance``
+    is one minus the length of the mean doubled-angle unit vector. Opposite
+    spots count as the same axis for balance. Both metrics use contributing
+    noncentral reference directions, each once per retained spot, on [0, 1].
+    Neither is a confidence probability.
+
+    With ``uncertainty='jackknife'``, the four ``*_se`` maps estimate
+    sensitivity to individual peak pairs (rotation in radians). A failed
+    deletion leaves NaN; inspect ``uncertainty_status``. ``max_strain_change``
+    is the largest absolute change in exx, eyy or exy on deleting one pair.
+    No estimates include detector calibration, reference choice, alternative
+    assignments, or correlations between spots.
     """
 
     exx: np.ndarray
@@ -3057,6 +2917,17 @@ class StrainResult:
     output_basis_matrix: np.ndarray | None = None
     fit_status: np.ndarray | None = None
     condition_numbers: np.ndarray | None = None
+    matching_steps: np.ndarray | None = None
+    reference_counts: np.ndarray | None = None
+    matched_fraction: np.ndarray | None = None
+    angular_coverage: np.ndarray | None = None
+    directional_balance: np.ndarray | None = None
+    exx_se: np.ndarray | None = None
+    eyy_se: np.ndarray | None = None
+    exy_se: np.ndarray | None = None
+    erot_se: np.ndarray | None = None
+    max_strain_change: np.ndarray | None = None
+    uncertainty_status: np.ndarray | None = None
 
     @property
     def valid_mask(self):
@@ -3068,6 +2939,52 @@ class StrainResult:
             & np.isfinite(self.exy)
             & np.isfinite(self.erot)
         )
+
+    def quality_mask(self, *, min_matches=None, max_relative_rmse=None, min_matched_fraction=None,
+                     min_angular_coverage=None, min_directional_balance=None, max_condition_number=None,
+                     max_strain_change=None, max_strain_se=None, max_rotation_se=None):
+        """Select finite fits using explicit, inclusive thresholds, without changing maps.
+
+        By default this is ``valid_mask``. All supplied criteria must hold
+        and their measurements must be finite. Fraction, coverage and balance
+        use [0, 1]; RMSE is relative to RMS reference radius. The three
+        uncertainty criteria require ``uncertainty='jackknife'``. Strain
+        limits are fractions (0.01 is 1%); rotation limits are radians.
+        ``max_strain_se`` applies to the largest of the three strain standard
+        errors. A small residual alone does not rule out poor peak geometry.
+        """
+        keep = self.valid_mask
+        if min_matches is not None:
+            if (isinstance(min_matches, (bool, np.bool_)) or not isinstance(min_matches, Integral)
+                    or min_matches < 0):
+                raise ValueError('min_matches must be a nonnegative integer.')
+            keep &= self.match_counts >= min_matches
+        criteria = (
+            ('max_relative_rmse', max_relative_rmse, ('relative_fit_rmse',)),
+            ('min_matched_fraction', min_matched_fraction, ('matched_fraction',)),
+            ('min_angular_coverage', min_angular_coverage, ('angular_coverage',)),
+            ('min_directional_balance', min_directional_balance, ('directional_balance',)),
+            ('max_condition_number', max_condition_number, ('condition_numbers',)),
+            ('max_strain_change', max_strain_change, ('max_strain_change',)),
+            ('max_strain_se', max_strain_se, ('exx_se', 'eyy_se', 'exy_se')),
+            ('max_rotation_se', max_rotation_se, ('erot_se',)),
+        )
+        for name, bound, fields in criteria:
+            if bound is None:
+                continue
+            lower = name.startswith('min_')
+            if (isinstance(bound, (bool, np.bool_)) or not isinstance(bound, Real)
+                    or not np.isfinite(bound) or bound < 0 or (lower and bound > 1)):
+                limit = 'in [0, 1]' if lower else 'nonnegative'
+                raise ValueError(f'{name} must be finite and {limit}.')
+            for field in fields:
+                values = getattr(self, field)
+                if values is None:
+                    hint = (" Request uncertainty='jackknife' in get_strains."
+                            if field.endswith('_se') or field == 'max_strain_change' else '')
+                    raise ValueError(f'{field} was not computed.{hint}')
+                keep &= np.isfinite(values) & (values >= bound if lower else values <= bound)
+        return keep
 
     def as_real_space(self, component='exx'):
         """Return a 2D map with the source scan-axis calibration.
@@ -3087,6 +3004,17 @@ class StrainResult:
             'initial_match_counts': ('Initially matched peaks', 'peaks'),
             'outlier_counts': ('Rejected peaks', 'peaks'),
             'valid_mask': ('Valid strain fits', None),
+            'condition_numbers': ('Fit condition number', None),
+            'matching_steps': ('Matching iterations', 'passes'),
+            'reference_counts': ('Finite reference peaks', 'peaks'),
+            'matched_fraction': ('Retained reference fraction', None),
+            'angular_coverage': ('Angular coverage', None),
+            'directional_balance': ('Directional balance', None),
+            'exx_se': ('Jackknife SE: exx', None),
+            'eyy_se': ('Jackknife SE: eyy', None),
+            'exy_se': ('Jackknife SE: exy', None),
+            'erot_se': ('Jackknife SE: rotation', 'rad'),
+            'max_strain_change': ('Largest single-pair strain change', None),
         }
         if component not in quantities:
             raise ValueError(
@@ -3094,6 +3022,8 @@ class StrainResult:
                 f"{', '.join(quantities)}."
             )
         values = getattr(self, component)
+        if values is None:
+            raise ValueError(f'{component} was not recorded for this result.')
         if values.ndim != 2:
             raise ValueError(
                 'as_real_space requires a 2D scan map; this result is a 1D stack.'
@@ -3106,6 +3036,53 @@ class StrainResult:
             origin=self.real_origin,
             quantity=quantity,
             value_units=value_units,
+        )
+
+    def plot_diagnostics(self, *, axis_units='auto', figsize=(13, 7), show=True):
+        """Plot fit quality, retained/rejected counts, conditioning and status.
+
+        Returns ``(fig, axes)``. A 2D scan uses scan calibration when
+        available; a stack uses pattern indices. ``axis_units`` accepts
+        'auto', 'pixels' or 'calibrated'. Residuals are always in the input
+        peak units and are not a measure of orientation confidence. A low
+        error with few pairs or a large condition number needs inspection.
+        No per-peak diagnostics are required.
+        """
+        return _plot_strain_diagnostics(self, axis_units=axis_units, figsize=figsize, show=show)
+
+    def plot_reliability(self, *, axis_units='auto', figsize=(13, 7.5), show=True):
+        """Show pair coverage, directional support, errors and peak sensitivity.
+
+        Without jackknife estimates, show pair counts and conditioning in
+        the last two panels instead. The original arrays are not filtered.
+        Returns (fig, axes) for a scan or a pattern stack.
+        """
+        from fourdenoise_diagnostics import _plot_strain_reliability
+
+        return _plot_strain_reliability(self, axis_units=axis_units, figsize=figsize, show=show)
+
+    def plot_matches(self, index, *, show_unmatched=True, show_residuals=True,
+                     show_influence=False, figsize=(8, 6), ax=None, show=True):
+        """Overlay a selected fit, returning ``(fig, ax)`` with equal aspect.
+
+        Requires ``get_strains(..., return_transform=True)``. Pass ``(Ry, Rx)``
+        for a scan or one integer for a stack. Blue circles show measured
+        peaks; orange crosses show fitted reference positions. Red symbols
+        mark rejected pairs. Hide non-candidates, ambiguous or intensity-
+        filtered peaks with ``show_unmatched=False``. Segment lengths show
+        the actual residuals unless ``show_residuals=False``. Detector
+        pixel rows increase downwards; calibrated Ky increases upwards.
+        R/Q changes the strain reporting frame, not the peak coordinates.
+
+        With ``uncertainty='jackknife'``, ``show_influence=True`` rings
+        the measured spot whose removal most changes a strain component.
+        The legend gives zero-based measured and reference indices, and
+        the signed change (refit minus full fit) in dimensionless strain.
+        This identifies a sensitive pair, not necessarily an incorrect one.
+        """
+        return _plot_strain_matches(
+            self, index, show_unmatched=show_unmatched, show_residuals=show_residuals,
+            show_influence=show_influence, figsize=figsize, ax=ax, show=show,
         )
 
     def _tuple_values(self):
@@ -3128,30 +3105,6 @@ class StrainResult:
             f'real_units={self.real_units!r}, '
             f'diagnostics={self.diagnostics is not None})'
         )
-
-
-def _braggness_pattern(pattern, annulus_mask, sigma, top_pixels,
-                       denominator_floor):
-    """Evaluate one finite Cartesian pattern without modifying its values.
-
-    The caller validates the common detector mask and calculation settings.
-    Floating inputs up to 32 bits use float32; other real numeric inputs use
-    float64. Filtering precedes annulus selection, including at image edges.
-    """
-    dtype = np.float32 if pattern.dtype.kind == 'f' and pattern.dtype.itemsize <= 4 else np.float64
-    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-        work = np.asarray(pattern, dtype=dtype)
-        smooth = gaussian_filter(work, sigma=sigma, mode='reflect', truncate=4.0)
-        residual = np.maximum(work - smooth, 0)
-        if not np.isfinite(residual).all():
-            raise FloatingPointError('Gaussian residual is not finite.')
-        top = np.partition(residual[annulus_mask], -top_pixels)[-top_pixels:]
-        total = float(np.sum(work[annulus_mask], dtype=np.float64))
-        numerator = float(np.sum(top, dtype=np.float64))
-        score = np.float32(numerator / max(total, denominator_floor))
-    if not np.isfinite(total) or not np.isfinite(numerator) or not np.isfinite(score):
-        raise FloatingPointError('Braggness is not representable as a finite float32 score.')
-    return score
 
 
 @dataclass(slots=True, repr=False, eq=False)
@@ -3217,6 +3170,8 @@ class HyperData:
     See :meth:`__init__` for file-format, calibration, and metadata options.
     """
 
+    _braggness_result_type = BraggnessResult
+
     def __init__(self, data,
                  real_units: str = None,
                  real_conv_factor: float | tuple[float, float] = None,
@@ -3238,7 +3193,7 @@ class HyperData:
                  rq_calibration=None,
                  metadata_path='auto',
                  acquisition_metadata=None,
-                 cepstral_metadata=None):
+                 cepstral_metadata=None, axis_order=None):
         """Wrap an array or load a dataset with optional axis reversal.
 
         ``flip_axis`` accepts one axis or a sequence of axes to reverse. For
@@ -3256,6 +3211,13 @@ class HyperData:
         For generic files, ``clip_on_load`` replaces values below 1 with 1 and
         ``repair_nans`` replaces NaN-containing patterns with neighbor averages.
         Both are opt-in; loading preserves the stored data by default.
+        Tagged HDF5/py4DSTEM axes are reordered to ``(Ry, Rx, Ky, Kx)``
+        when labels unambiguously identify them. Original labels, shape and
+        the applied permutation are kept in ``acquisition_metadata``. For a
+        native HDF5 or NumPy file, ``axis_order`` explicitly specifies source
+        indices in analysis order. An identity permutation forces storage order.
+        ``flip_axis`` applies after reordering. Multiple DataCubes require
+        an explicit ``hdf5_dataset``.
         For ``.raw`` files, ``raw_shape`` specifies the full stored shape;
         ``raw_dtype`` and ``raw_order`` specify the binary layout. Explicit
         ``raw_shape`` disables EMPAD metadata-row trimming by default. Set
@@ -3291,6 +3253,11 @@ class HyperData:
         calibration and is mutually exclusive with ``polar_metadata``.
         """
         loaded_metadata = {}
+        calibration_override = any(v is not None for v in (
+            real_units, real_conv_factor, real_origin, reciprocal_units, reciprocal_conv_factor,
+            polar_metadata, center_beam_metadata, cepstral_metadata, rq_calibration,
+        ))
+        saved_file = False
         imported_acquisition = {}
         data_path = None
         if metadata_path is not None and not isinstance(metadata_path, (str, Path)):
@@ -3309,7 +3276,31 @@ class HyperData:
             if raw_shape is not None and data_path.suffix.lower() != '.raw':
                 raise ValueError("raw_shape applies only to .raw files.")
             if _is_hyperdata_hdf5_file(data_path):
+                saved_file = True
+                if axis_order is not None:
+                    raise ValueError('axis_order cannot override a saved HyperData coordinate system.')
+                if hdf5_dataset is not None and str(hdf5_dataset).strip('/\\') != 'array':
+                    raise ValueError("Saved HyperData files contain their data at '/array'.")
                 data, loaded_metadata = _load_hyperdata_hdf5(data_path)
+                if 'restore_geometry' in (loaded_metadata.get('unfold_metadata') or {}) and any(
+                    value is not None for value in (
+                        real_units, real_conv_factor, real_origin, reciprocal_units, reciprocal_conv_factor,
+                        polar_metadata, center_beam_metadata, cepstral_metadata, rq_calibration, flip_axis,
+                    )
+                ):
+                    raise ValueError('Use unfold(undo=True) before overriding saved geometry.')
+                if reciprocal_units is not None or reciprocal_conv_factor is not None:
+                    if any(loaded_metadata.get(k) is not None for k in ('polar_metadata', 'cepstral_metadata')):
+                        raise ValueError('Reciprocal calibration overrides require Cartesian diffraction axes.')
+                    reciprocal_units, reciprocal_conv_factor = self._validate_scale(
+                        reciprocal_units, reciprocal_conv_factor, 'reciprocal',
+                    )
+                    if center_beam_metadata is None:
+                        center_beam_metadata = _recalibrated_beam(
+                            loaded_metadata.get('center_beam_metadata'), data.shape[-2:],
+                            loaded_metadata.get('reciprocal_conv_factor'),
+                            reciprocal_units, reciprocal_conv_factor,
+                        )
             elif data_path.suffix.lower() == '.4denoise':
                 if not data_path.exists():
                     raise FileNotFoundError(f"'{data_path}' does not exist.")
@@ -3320,18 +3311,33 @@ class HyperData:
             else:
                 if acquisition_metadata is None:
                     imported_acquisition = _load_acquisition_metadata(data_path, metadata_path)
-                data = read_4D(
-                    str(data_path),
-                    hdf5_dataset=hdf5_dataset,
-                    mat_variable=mat_variable,
-                    clip=clip_on_load,
-                    repair_nans=repair_nans,
-                    raw_shape=raw_shape,
-                    raw_dtype=raw_dtype,
-                    raw_order=raw_order,
-                    trim_meta=raw_trim_meta,
-                    trim_dims=raw_trim_dims,
-                )
+                if data_path.suffix.lower() in {'.h5', '.hdf5', '.hdf', '.emd'}:
+                    data, loaded_metadata = _read_hdf5_file(
+                        data_path, hdf5_dataset, return_metadata=True, axis_order=axis_order,
+                    )
+                    data = _prepare_loaded_array(data, data_path, clip_on_load, repair_nans)
+                else:
+                    data = read_4D(
+                        str(data_path),
+                        hdf5_dataset=hdf5_dataset,
+                        mat_variable=mat_variable,
+                        clip=clip_on_load,
+                        repair_nans=repair_nans,
+                        raw_shape=raw_shape,
+                        raw_dtype=raw_dtype,
+                        raw_order=raw_order,
+                        trim_meta=raw_trim_meta,
+                        trim_dims=raw_trim_dims, axis_order=axis_order,
+                    )
+                    if axis_order is not None:
+                        order = _axis_permutation(data.ndim, axis_order)
+                        loaded_metadata['acquisition_metadata'] = dict(
+                            format='NumPy', source_shape=tuple(np.asarray(data.shape)[np.argsort(order)]),
+                            axis_order=order, effective_axes=_axis_names(data.ndim),
+                            axis_order_source='explicit',
+                        )
+        elif axis_order is not None:
+            raise ValueError('axis_order applies only to native NumPy and HDF5 files.')
         elif mat_variable is not None:
             raise ValueError("mat_variable applies only to .mat files.")
 
@@ -3340,9 +3346,12 @@ class HyperData:
         if imported_acquisition:
             _validate_acquisition_shape(imported_acquisition, data.shape)
         if acquisition_metadata is None:
-            acquisition_metadata = (
-                imported_acquisition or loaded_metadata.get('acquisition_metadata')
-            )
+            acquisition_metadata = loaded_metadata.get('acquisition_metadata')
+            if imported_acquisition:
+                if acquisition_metadata:
+                    acquisition_metadata = dict(acquisition_metadata, sidecar=imported_acquisition)
+                else:
+                    acquisition_metadata = imported_acquisition
 
         if (
             real_units is None
@@ -3367,7 +3376,10 @@ class HyperData:
         if center_beam_metadata is None and loaded_metadata:
             center_beam_metadata = loaded_metadata.get('center_beam_metadata')
         if real_origin is None:
-            real_origin = loaded_metadata.get('real_origin', (0.0, 0.0))
+            real_origin = _recalibrated_origin(
+                loaded_metadata.get('real_origin', (0.0, 0.0)), loaded_metadata.get('real_units'),
+                real_units.strip() if isinstance(real_units, str) else None,
+            )
         if rq_calibration is None:
             rq_calibration = loaded_metadata.get('rq_calibration')
 
@@ -3379,6 +3391,8 @@ class HyperData:
 
         flip_axes = self._normalize_flip_axes(flip_axis, data.ndim)
         if flip_axes:
+            pre_flip = dict(real_origin=_normalize_real_origin(real_origin),
+                            real_conv_factor=real_conv_factor, rq_calibration=rq_calibration)
             geometry = _transform_geometry(
                 {'real_units': real_units, 'real_conv_factor': real_conv_factor,
                  'real_origin': real_origin, 'reciprocal_units': reciprocal_units,
@@ -3418,9 +3432,56 @@ class HyperData:
         )
 
         if real_units is not None or real_conv_factor is not None:
-            self.set_real_scale(real_units, real_conv_factor)
+            self.real_units, self.real_conv_factor = self._validate_scale(
+                real_units, real_conv_factor, 'real',
+            )
         if reciprocal_units is not None or reciprocal_conv_factor is not None:
-            self.set_reciprocal_scale(reciprocal_units, reciprocal_conv_factor)
+            self.reciprocal_units, self.reciprocal_conv_factor = self._validate_scale(
+                reciprocal_units, reciprocal_conv_factor, 'reciprocal',
+            )
+
+        calibration = _history_calibration(dict(self._coordinate_metadata(), rq_calibration=self.rq_calibration))
+        if flip_axes:
+            if hasattr(pre_flip['rq_calibration'], 'to_dict'):
+                pre_flip['rq_calibration'] = pre_flip['rq_calibration'].to_dict()
+            calibration.update(pre_flip)
+        backend = None if data_path is None else '4denoise' if saved_file else data_path.suffix.lower()[1:]
+        parameters = _history_calibration(loaded_metadata) if saved_file else dict(calibration)
+        if data_path is not None and not saved_file:
+            parameters.update(clip_on_load=clip_on_load, repair_nans=repair_nans)
+            if backend == 'raw':
+                parameters.update(raw_shape=raw_shape, raw_order=raw_order, raw_dtype=str(np.dtype(raw_dtype)),
+                                  raw_trim_meta=raw_trim_meta, raw_trim_dims=raw_trim_dims)
+            if mat_variable is not None:
+                parameters['mat_variable'] = mat_variable
+        self._history = _initial_history(
+            self.shape, self.dtype, saved=loaded_metadata.get('processing_history'),
+            backend=backend, parameters=parameters,
+            acquisition=None if saved_file else (loaded_metadata.get('acquisition_metadata') or imported_acquisition),
+        )
+        if saved_file and calibration_override:
+            self._record_change('override_calibration', calibration)
+        if flip_axes:
+            self._record_change('flip', dict(axes=flip_axes))
+
+    def history(self, *, print_info=False):
+        """Return an independent list of processing steps, optionally printing it.
+
+        Each step stores ``operation``, compact ``parameters``, input/output
+        shapes and dtypes. The first step is ``create`` or ``load``. Named
+        dataset transforms and calibration edits append new steps. Copying,
+        saving and reopening do not; old files start at load. Use
+        ``data.history(print_info=True)`` for a readable listing.
+
+        This is a processing summary, not a replay script. It omits full
+        paths, array payloads, plot settings and direct element edits such
+        as ``data.array[...] = ...``. Results that are not HyperData (for
+        example, a peak table) do not alter the source's history.
+        """
+        return _history_copy(self._history, print_info)
+
+    def _record_change(self, operation, parameters):
+        self._history = _record(self._history, operation, parameters, self.shape, self.dtype)
 
     @property
     def acquisition_metadata(self):
@@ -3442,6 +3503,8 @@ class HyperData:
         ``acquisition_metadata['raw_metadata']`` and ``['field_sources']``.
         """
         lines = [f'Current data shape: {self.shape}']
+        if self.axis_names:
+            lines.append(f'Current data axes: {self.axis_names}')
         lines.extend(_acquisition_summary(self.acquisition_metadata))
         for label, factor, units in (
             ('real-space', self.real_conv_factor, self.real_units),
@@ -3482,10 +3545,13 @@ class HyperData:
         if old_shape is not None and old_shape != new_array.shape:
             self.unfold_metadata = None
             if old_shape[-2:] != new_array.shape[-2:]:
+                self.reciprocal_units = self.reciprocal_conv_factor = None
                 self.polar_metadata = None
                 self.cepstral_metadata = None
                 self.center_beam_metadata = None
-                self.rq_calibration = None
+                self._rq_calibration = None
+        if old_shape is not None and hasattr(self, '_history'):
+            self._record_change('replace_array', {})
 
     @staticmethod
     def _normalize_flip_axes(flip_axis, ndim):
@@ -3546,13 +3612,10 @@ class HyperData:
             raise ValueError(f"'{label}_units' must be a non-empty string.")
         if label == 'real':
             return units.strip(), _normalize_real_spacing(conv_factor)
-        try:
-            factor = float(conv_factor)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"'{label}_conv_factor' must be a positive finite scalar.") from exc
-        if not np.isscalar(conv_factor) or not np.isfinite(factor) or factor <= 0:
+        if (isinstance(conv_factor, bool) or not isinstance(conv_factor, Real)
+                or not np.isfinite(float(conv_factor)) or conv_factor <= 0):
             raise ValueError(f"'{label}_conv_factor' must be a positive finite scalar.")
-        return units.strip(), factor
+        return units.strip(), float(conv_factor)
 
     @property
     def rq_calibration(self):
@@ -3561,7 +3624,18 @@ class HyperData:
 
     @rq_calibration.setter
     def rq_calibration(self, value):
+        self._check_calibration_edit()
         self._rq_calibration = _coerce_rq_calibration(value)
+        if hasattr(self, '_history'):
+            self._record_change('set_rq_calibration', self._rq_calibration.to_dict()
+                                if self._rq_calibration is not None else {'calibration': None})
+
+    def _check_calibration_edit(self, *, detector=False):
+        """Prevent a later fold from silently reverting an explicit calibration."""
+        if 'restore_geometry' in (getattr(self, 'unfold_metadata', None) or {}):
+            raise ValueError('Use unfold(undo=True) before changing calibration.')
+        if detector and (self.is_polar or self.is_cepstral):
+            raise ValueError('Reciprocal calibration requires Cartesian diffraction axes.')
 
     def set_rq_calibration(self, rotation_deg=None, mirror_axis=None, *, calibration=None):
         """Store real-to-detector orientation without changing array values.
@@ -3696,45 +3770,115 @@ class HyperData:
             figsize=figsize, show=show, export_path=export_path,
         )
 
-    def set_real_scale(self, units: str, conv_factor):
+    def set_real_scale(self, units: str, conv_factor, *, real_origin=None):
         """
         Attach scalar or ``(y, x)`` real-space units per pixel.
 
         Signed steps preserve physical coordinates when a scan axis is flipped.
+        The first scan position is converted between recognized length units.
+        Pass ``real_origin=(y, x)`` to reset it in the new units instead.
         """
+        self._check_calibration_edit()
         units, conv_factor = self._validate_scale(units, conv_factor, 'real')
+        self.real_origin = _recalibrated_origin(self.real_origin, self.real_units, units, real_origin)
         self.real_units = units
         self.real_conv_factor = conv_factor
+        self._record_change('set_real_scale', dict(units=units, conv_factor=conv_factor, real_origin=self.real_origin))
         return self
 
     def set_real_origin(self, origin):
         """Set the physical ``(y, x)`` coordinate of scan pixel ``(0, 0)``."""
+        self._check_calibration_edit()
         self.real_origin = _normalize_real_origin(origin)
+        self._record_change('set_real_origin', dict(origin=self.real_origin))
         return self
 
     def set_reciprocal_scale(self, units: str, conv_factor: float):
-        """
-        Attach a reciprocal-space calibration in units per pixel.
-        """
+        """Recalibrate Cartesian pixels and beam labels without moving the beam."""
+        self._check_calibration_edit(detector=True)
         units, conv_factor = self._validate_scale(
             units, conv_factor, 'reciprocal'
         )
+        self.center_beam_metadata = _recalibrated_beam(
+            self.center_beam_metadata, self.pattern_shape, self.reciprocal_conv_factor,
+            units, conv_factor,
+        )
         self.reciprocal_units = units
         self.reciprocal_conv_factor = conv_factor
+        self._record_change('set_reciprocal_scale', dict(units=units, conv_factor=conv_factor))
         return self
 
     def clear_real_scale(self):
         """Remove the stored real-space calibration."""
+        self._check_calibration_edit()
         self.real_units = None
         self.real_conv_factor = None
         self.real_origin = (0.0, 0.0)
+        self._record_change('clear_real_scale', {})
         return self
 
     def clear_reciprocal_scale(self):
-        """Remove the stored reciprocal-space calibration."""
+        """Clear Cartesian calibration, retaining beam geometry in pixels."""
+        self._check_calibration_edit(detector=True)
+        self.center_beam_metadata = _recalibrated_beam(
+            self.center_beam_metadata, self.pattern_shape, self.reciprocal_conv_factor, None, None,
+        )
         self.reciprocal_units = None
         self.reciprocal_conv_factor = None
+        self._record_change('clear_reciprocal_scale', {})
         return self
+
+    @classmethod
+    def inspect(cls, filename, hdf5_dataset=None, *, print_info=False, **options):
+        """Inspect geometry and calibration without loading detector pixels.
+
+        Parameters
+        ----------
+        filename : str or pathlib.Path
+            Any file supported by ``open``, or a classic MATLAB file.
+        hdf5_dataset : str, optional
+            Select an HDF5 path. Without a unique candidate the returned
+            dictionary lists ``candidates`` rather than choosing by size.
+        print_info : bool, default False
+            Print a summary in addition to returning it.
+        **options
+            Same selection, calibration and reader options as ``open``.
+            Classic MAT headers identify a MATLAB class, not complex storage;
+            their byte count is an estimate for real-valued data.
+
+        Returns
+        -------
+        dict
+            Stored and effective geometry, data size in bytes, detector and
+            scan calibration, center and R/Q provenance, and lazy support.
+            Native readers inspect headers, axes and metadata only. Optional
+            plugins control their own header reads. No scan or undo payload
+            is materialized by 4Denoise.
+
+        Examples
+        --------
+        >>> info = HyperData.inspect("scan.h5", print_info=True)
+        >>> info["effective_axes"]
+        ('Ry', 'Rx', 'Ky', 'Kx')
+        """
+        if not isinstance(print_info, (bool, np.bool_)):
+            raise TypeError('print_info must be boolean.')
+        with _open_diffraction_source(
+            filename, cls, ReciprocalSpace, real_type=RealSpace,
+            hdf5_dataset=hdf5_dataset, header_only=True, **options,
+        ) as report:
+            if print_info:
+                for key, value in report.items():
+                    if value is not None:
+                        print(f"{key}: {value}")
+            return report
+
+    @property
+    def axis_names(self):
+        """Current dimensions, distinct from original acquisition labels."""
+        if self.unfold_metadata is not None:
+            return _unfolded_axis_names(self.unfold_metadata, self.ndim)
+        return _axis_names(self.ndim, polar=self.is_polar, cepstral=self.is_cepstral)
 
     @classmethod
     @contextmanager
@@ -3742,14 +3886,20 @@ class HyperData:
              real_conv_factor=None, reciprocal_units=None,
              reciprocal_conv_factor=None, real_origin=None,
              backend='auto', reader=None, dataset=None,
-             axis_order=None, reader_kwargs=None):
+             axis_order=None, reader_kwargs=None, raw_shape=None,
+             raw_dtype=np.float32, raw_order='C', raw_trim_meta=None,
+             raw_trim_dims=(128, 128), metadata_path='auto', mat_variable=None):
         """Open disk-backed data without loading the complete array into RAM.
 
         Returns a context manager yielding a read-only :class:`DiffractionSource`.
         Supports nonempty 3D stacks and 4D scans in ``.npy``, ``.h5``,
-        ``.hdf5``, ``.hdf`` and saved ``.4denoise`` files. NumPy arrays are
-        memory-mapped read-only; HDF5 arrays remain on disk. Other formats
-        use the optional RosettaSciIO backend when a curated lazy reader is
+        ``.hdf5``, ``.hdf``, tagged py4DSTEM ``.emd``, MATLAB v7.3
+        and saved ``.4denoise`` files. NumPy and raw arrays are mapped
+        read-only. For ``.raw`` specify ``raw_shape``, ``raw_dtype``,
+        ``raw_order`` and optional ``raw_trim_meta``/``raw_trim_dims``
+        as in the constructor. ``metadata_path`` selects an EMPAD sidecar
+        for raw files. For v7.3 use ``mat_variable`` to select the dataset.
+        Other formats use the optional RosettaSciIO backend when a curated lazy reader is
         available. Object arrays and NumPy archives are not supported.
 
         ``backend='auto'`` prefers native NumPy/HDF5 readers for their formats.
@@ -3786,7 +3936,11 @@ class HyperData:
 
         ``hdf5_dataset`` selects one array when generic HDF5 has several.
         Saved HyperData files restore calibration and acquisition/geometry
-        metadata automatically. Generic HDF5 and NumPy files have no assumed
+        metadata automatically. Tagged native py4DSTEM DataCubes import
+        explicit calibration and reorder recognized axes. Native unlabeled
+        data retain storage order. An explicit ``axis_order`` overrides inferred
+        HDF5 or NumPy axes, not the geometry of a saved HyperData file.
+        Other generic HDF5 and NumPy files have no assumed
         calibration. Supply both units and conversion factor for each domain
         to set or override its calibration, and optionally ``real_origin``.
         These overrides affect returned objects, never the source file.
@@ -3823,12 +3977,15 @@ class HyperData:
             reciprocal_conv_factor=reciprocal_conv_factor, real_origin=real_origin,
             backend=backend, reader=reader, dataset=dataset,
             axis_order=axis_order, reader_kwargs=reader_kwargs,
+            raw_shape=raw_shape, raw_dtype=raw_dtype, raw_order=raw_order,
+            raw_trim_meta=raw_trim_meta, raw_trim_dims=raw_trim_dims,
+            metadata_path=metadata_path, mat_variable=mat_variable,
         ) as source:
             yield source
 
     @classmethod
     @contextmanager
-    def open_hdf5(cls, filename, hdf5_dataset=None):
+    def open_hdf5(cls, filename, hdf5_dataset=None, *, axis_order=None):
         """Open an HDF5 diffraction source using the shared disk-backed reader.
 
         Accepts ``.h5``, ``.hdf5``, ``.hdf`` and ``.4denoise`` paths. This
@@ -3836,9 +3993,9 @@ class HyperData:
         as :meth:`open`; use that method for NumPy files or explicit calibration
         overrides. Existing HDF5 streaming workflows continue to use this API.
         """
-        if Path(filename).suffix.lower() not in {'.h5', '.hdf5', '.hdf', '.4denoise'}:
+        if Path(filename).suffix.lower() not in {'.h5', '.hdf5', '.hdf', '.4denoise', '.emd'}:
             raise ValueError('open_hdf5 requires an HDF5 file path.')
-        with cls.open(filename, hdf5_dataset=hdf5_dataset) as source:
+        with cls.open(filename, hdf5_dataset=hdf5_dataset, axis_order=axis_order, backend='native') as source:
             yield source
 
     @classmethod
@@ -4049,6 +4206,7 @@ class HyperData:
 
         metadata = {
             'acquisition_metadata': self.acquisition_metadata,
+            'processing_history': _encode_history(self._history),
             'real_units': self.real_units,
             'real_conv_factor': self.real_conv_factor,
             'real_origin': self.real_origin,
@@ -4123,7 +4281,7 @@ class HyperData:
                real_origin=_SCALE_UNSET,
                rq_calibration=_SCALE_UNSET,
                cepstral_metadata=_SCALE_UNSET,
-               preserve_unfold=False):
+               preserve_unfold=False, operation=None, parameters=None):
         """Create an object; retain unfolding only for shape-preserving values."""
         if real_units is _SCALE_UNSET:
             real_units = self.real_units
@@ -4170,6 +4328,9 @@ class HyperData:
             result.unfold_metadata = _clone_unfold_metadata(
                 self.unfold_metadata, share_payload=True,
             )
+        result._history = self._history
+        if operation:
+            result._record_change(operation, parameters or {})
         return result
 
     def _spawn_reciprocal(self, data, units=_SCALE_UNSET,
@@ -4232,65 +4393,6 @@ class HyperData:
             self.real_conv_factor,
             label='selection_units',
         )
-
-    def _resolve_reciprocal_detector_units(self, detector_units):
-        """Resolve how Cartesian reciprocal detector inputs are interpreted."""
-        return _resolve_unit_mode(
-            detector_units,
-            self.reciprocal_units,
-            self.reciprocal_conv_factor,
-            label='detector_units',
-        )
-
-    def _resolve_polar_radius_units(self, detector_units):
-        """
-        Resolve units for radial detector inputs on polar data.
-
-        The radial axis stores both original Cartesian-pixel radii and, when
-        available, calibrated reciprocal radii. ``auto`` follows the calibrated
-        path only if the source Cartesian calibration exists.
-        """
-        metadata = self.polar_metadata or {}
-        mode = _normalize_unit_mode(detector_units, label='detector_units')
-        units = metadata.get('cartesian_reciprocal_units')
-        conv_factor = metadata.get('cartesian_reciprocal_conv_factor')
-
-        if mode == 'pixels':
-            return None, None, 'pixels'
-        if units is None or conv_factor is None:
-            if mode == 'calibrated':
-                raise ValueError(
-                    "detector_units='calibrated' requires polar metadata with "
-                    "the original reciprocal-space calibration."
-                )
-            return None, None, 'pixels'
-        if not np.isscalar(conv_factor) or conv_factor <= 0:
-            raise ValueError(
-                "polar_metadata['cartesian_reciprocal_conv_factor'] must be "
-                "a positive scalar."
-            )
-        return str(units).strip(), float(conv_factor), 'calibrated'
-
-    @staticmethod
-    def _scale_values_to_pixels(values, conv_factor):
-        """Convert calibrated distances to pixel distances."""
-        return np.asarray(values, dtype=float) / float(conv_factor)
-
-    @staticmethod
-    def _calibrated_centers_to_pixels(centers, conv_factor, shape):
-        """
-        Convert calibrated ``(ky, kx)`` coordinates to pixel coordinates.
-
-        Calibrated reciprocal coordinates are centered at the diffraction
-        origin, with positive ``kx`` to the right and positive ``ky`` upward.
-        """
-        centers = np.asarray(centers, dtype=float)
-        center_y = (shape[0] - 1) / 2.0
-        center_x = (shape[1] - 1) / 2.0
-        return np.column_stack((
-            center_y - centers[:, 0] / float(conv_factor),
-            center_x + centers[:, 1] / float(conv_factor),
-        ))
 
     @property
     def available_denoising_methods(self):
@@ -4496,37 +4598,28 @@ class HyperData:
         )
         return (reconstruction, errors) if return_errors else reconstruction
 
-    def _denoised_unfold_spawn_kwargs(self, metadata, unfolded, restored_shape):
-        """Keep calibration coherent when undo returns cropped/resized data."""
-        if tuple(restored_shape) == self.shape:
-            return {}
-
+    def _unfold_restore_geometry(self, metadata, working):
+        """Record geometry for the shape actually returned by undo, never pixel values."""
         strategy = metadata.get('curve_shape_strategy')
-        options = {}
-        if strategy == 'resize':
-            options.update(
-                real_units=unfolded.real_units,
-                real_conv_factor=unfolded.real_conv_factor,
-                real_origin=unfolded.real_origin,
-                reciprocal_units=unfolded.reciprocal_units,
-                reciprocal_conv_factor=unfolded.reciprocal_conv_factor,
-            )
-        elif strategy == 'center_crop' and metadata['domain'] in ('real', 'both'):
-            crop = (
-                metadata['real_crop_slices']
-                if metadata['domain'] == 'both'
-                else metadata['crop_slices']
-            )
-            real_step = _real_spacing_pair(self.real_conv_factor)
-            options['real_origin'] = (
-                self.real_origin[0] + crop['y'][0] * real_step[0],
-                self.real_origin[1] + crop['x'][0] * real_step[1],
-            )
+        if strategy == 'resize' and not metadata.get('preserve_original'):
+            geometry = working._coordinate_metadata()
+        else:
+            geometry = self._coordinate_metadata()
+        if strategy == 'center_crop' and not metadata.get('preserve_excess'):
+            domain = metadata['domain']
 
-        if tuple(restored_shape[-2:]) != self.k_shape:
-            options['polar_metadata'] = None
-            options['center_beam_metadata'] = None
-        return options
+            def bounds(space):
+                if domain not in (space, 'both'):
+                    return None
+                crop = metadata[f'{space}_crop_slices' if domain == 'both' else 'crop_slices']
+                return crop['y'], crop['x']
+
+            geometry = _transform_geometry(
+                geometry, self.shape, _crop_restore_shape(metadata), 'crop',
+                real_bounds=bounds('real'), reciprocal_bounds=bounds('reciprocal'),
+            )
+        geometry['rq_calibration'] = self.rq_calibration.to_dict() if self.rq_calibration else None
+        return deepcopy(geometry)
 
     @staticmethod
     def _expected_denoised_refold_shape(metadata):
@@ -4935,6 +5028,10 @@ class HyperData:
         requested_errors = bool(kwargs.get('return_errors', False)) and not bool(
             kwargs.get('return_decomposition', False)
         )
+        settings = dict(method=method, domain=domain, options=kwargs)
+        if unfold_domain is not None:
+            settings.update(unfold_domain=unfold_domain, unfold_method=unfold_method,
+                            unfold_kwargs=unfold_kwargs)
         if convergence_ax is not None and not convergence_plot:
             raise ValueError("convergence_ax requires convergence_plot=True.")
         if convergence_plot:
@@ -5020,9 +5117,8 @@ class HyperData:
                 expected_shape=self._expected_denoised_refold_shape(
                     unfold_metadata,
                 ),
-                spawn_kwargs=self._denoised_unfold_spawn_kwargs(
-                    unfold_metadata, unfolded, refolded.shape,
-                ),
+                spawn_kwargs=dict(unfold_metadata['restore_geometry'], operation='denoise',
+                                  parameters=dict(settings, unfolded_shape=unfolded.shape)),
             )
             if convergence_plot:
                 self._plot_denoise_convergence(
@@ -5046,6 +5142,7 @@ class HyperData:
             method=method,
             return_array=return_array,
             allow_auxiliary=bool(kwargs.get('return_decomposition', False)),
+            spawn_kwargs=dict(operation='denoise', parameters=settings),
         )
         if convergence_plot:
             self._plot_denoise_convergence(
@@ -5191,7 +5288,10 @@ class HyperData:
         -------
         HyperData or tuple[HyperData, dict]
             New object containing the unfolded or restored data. The original
-            object is not modified.
+            object is not modified. Undo restores the beam center, axis
+            calibration, R/Q relationship and transformed coordinates for
+            the returned shape. For non-preserved crops or resizes these
+            describe the smaller or resampled data, not the original grid.
 
         Examples
         --------
@@ -5255,7 +5355,10 @@ class HyperData:
                 original_shape=original_shape,
                 return_metadata=True,
             )
-            result = self._spawn(restored)
+            result = self._spawn(
+                restored, **metadata.get('restore_geometry', {}), operation='unfold',
+                parameters=dict(undo=True, domain=metadata.get('domain'), method=metadata.get('method')),
+            )
             result.unfold_metadata = None
 
             if return_metadata:
@@ -5339,8 +5442,20 @@ class HyperData:
             original_values=original_values,
             return_metadata=True,
         )
-        result = working._spawn(unfolded)
+        metadata['detector_axes'] = self.axis_names[-2:]
+        metadata['restore_geometry'] = self._unfold_restore_geometry(metadata, working)
+        # Only a real-space traversal leaves full diffraction patterns on the last axes.
+        if metadata['representation'] == 'real_stack':
+            result = working._spawn(unfolded)
+        else:
+            result = working._spawn(unfolded, polar_metadata=None, cepstral_metadata=None,
+                                    center_beam_metadata=None)
         result.unfold_metadata = metadata
+        result._history = self._history
+        result._record_change('unfold', {key: metadata[key] for key in (
+            'domain', 'method', 'curve_shape_strategy', 'preserve_excess',
+            'preserve_original', 'resized_shape', 'resize_method', 'crop_slices',
+        ) if key in metadata})
 
         if warn_on_crop:
             notice = self._center_crop_notice(metadata)
@@ -5379,11 +5494,14 @@ class HyperData:
 
     def reshape(self, *shape, order='C', return_array=False):
         """
-        Return a row-major reshaped copy of this dataset.
+        Reshape the array in NumPy order, preserving only compatible geometry.
 
-        This is a thin HyperData wrapper around ``numpy.reshape``. It is useful
-        when the data are already unfolded/folded in standard row-major order
-        and the desired target shape is known directly.
+        Use this for a known row-major scan layout. Use ``unfold(undo=True)``
+        for stored traversals instead: a reshape does not undo permutations.
+        Changing the last two dimensions discards detector calibration and
+        any beam, R/Q, polar or cepstral geometry. Changing one 2D scan grid
+        to another clears its spacing and origin. The result can share memory
+        with the input; use ``copy()`` for an independent buffer.
 
         Parameters
         ----------
@@ -5402,9 +5520,10 @@ class HyperData:
         >>> stack = HyperData(folded.array).reshape(Ry * Rx, Ky, Kx)
         """
         if len(shape) == 1 and isinstance(shape[0], (tuple, list, np.ndarray)):
-            new_shape = tuple(int(v) for v in shape[0])
-        else:
-            new_shape = tuple(int(v) for v in shape)
+            shape = tuple(shape[0])
+        if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in shape):
+            raise TypeError("HyperData.reshape requires integer dimensions.")
+        new_shape = tuple(map(int, shape))
 
         if len(new_shape) < 2:
             raise ValueError("HyperData.reshape requires at least 2 dimensions.")
@@ -5420,29 +5539,38 @@ class HyperData:
 
         if return_array:
             return reshaped
-        return self._spawn(
-            reshaped,
-            rq_calibration=(self.rq_calibration if reshaped.shape[-2:] == self.pattern_shape else None),
-        )
-
+        if reshaped.shape == self.shape:
+            return self._spawn(reshaped, preserve_unfold=True, operation='reshape', parameters=dict(order=order))
+        if self.unfold_metadata is not None:
+            raise ValueError(
+                "Use unfold(undo=True) before reshaping a stored traversal, "
+                "or return_array=True for raw NumPy order."
+            )
+        geometry = {}
+        if reshaped.shape[-2:] != self.pattern_shape:
+            geometry.update(reciprocal_units=None, reciprocal_conv_factor=None,
+                            center_beam_metadata=None, polar_metadata=None,
+                            cepstral_metadata=None, rq_calibration=None)
+        if self.ndim == reshaped.ndim == 4 and reshaped.shape[:2] != self.real_shape:
+            geometry.update(real_units=None, real_conv_factor=None, real_origin=(0., 0.),
+                            rq_calibration=None)
+        return self._spawn(reshaped, **geometry, operation='reshape', parameters=dict(order=order))
 
     def swap_domains(self):
+        """Return a transposed Cartesian scan with the two axis pairs exchanged.
+
+        The result is a ``HyperData`` view, not a Fourier transform. Domain
+        calibrations are exchanged where representable, R/Q is inverted,
+        and the old scan origin and beam are not reused on the new axes.
         """
-        Swap the real space and reciprocal space coordinates in the 4D dataset.
-        For a dataset with dimensions (A, B, C, D),
-        this method swaps them to (C, D, A, B).
-        
-        Returns:
-        - swapped_data (numpy.ndarray): The 4D dataset with swapped dimensions.
-        """
-        
-        # The original order is (0, 1, 2, 3) and we want to change to (2, 3, 0, 1)
-        swapped_data = np.transpose(self.array, (2, 3, 0, 1))
+        if self.ndim != 4 or self.is_polar or self.is_cepstral:
+            raise ValueError("swap_domains requires a Cartesian 4D scan.")
+        swapped_data = self.array.transpose(2, 3, 0, 1)
         reciprocal_factor = self.real_conv_factor
         reciprocal_units = self.real_units
         if reciprocal_factor is not None:
             y_step, x_step = _real_spacing_pair(reciprocal_factor)
-            if y_step > 0 and np.isclose(y_step, x_step):
+            if y_step > 0 and np.isclose(y_step, x_step, atol=0, rtol=1e-12):
                 reciprocal_factor = y_step
             else:
                 reciprocal_factor = None
@@ -5457,6 +5585,7 @@ class HyperData:
 
         return self._spawn(
             swapped_data,
+            operation='swap_domains',
             real_units=self.reciprocal_units,
             real_conv_factor=self.reciprocal_conv_factor,
             real_origin=(0.0, 0.0),
@@ -5470,15 +5599,39 @@ class HyperData:
         )
     
     
+    def preview_alignment(self, *, n_samples=25, working_memory_mb=None, **alignment_options):
+        """Inspect candidate beam fits before processing a complete scan.
+
+        Sample up to ``n_samples`` positions across the scan or stack. Accepts
+        the same fit and rejection options as :meth:`alignment`. The default
+        is COM. Use ``method='disk', radius_range=(2, 10)`` for a radius
+        search. The reference reduction uses only the sampled patterns;
+        pass the same ``radius_reference_dp`` to both methods to fix it.
+        No interpolation or refinement iterations are performed. The memory
+        budget is in MiB and includes the stored sample.
+
+        Returns
+        -------
+        AlignmentPreview
+            Use ``preview.show()`` for overlays. The estimated crop may shrink
+            on the full scan if it contains more extreme displacements.
+        """
+        _require_pattern_axes(self.axis_names, 'preview_alignment')
+        return _preview_alignment(
+            self.array, self._coordinate_metadata(), n_samples=n_samples,
+            working_memory_mb=working_memory_mb, **alignment_options,
+        )
+
     def alignment(self, r_center=5, iterations=1,
                   center=None, method='com', search_radius=None,
                   enforce_square=False, fit_radius=False, radius_range=None,
                   radius_step=1, radius_operation='mean',
                   radius_reference_dp=None, template='disk',
                   trench_width=1.0, kernel_amp=1.0, trench_amp=-0.5,
-                  gaussian_sigma=None):
+                  gaussian_sigma=None, *, progress=True, return_diagnostics=False,
+                  reject_outliers=False, outlier_sigma=5.0, min_score=None, refinement='auto'):
         """
-        Align the diffraction patterns through the Center of mass of the center beam
+        Align a 3D stack or 4D scan using the direct beam in each pattern.
 
         Parameters
         ----------
@@ -5489,9 +5642,9 @@ class HyperData:
             ``method='template'``, the first pass crops and aligns to a common
             output shape; additional passes re-fit the center on the aligned
             stack and apply residual subpixel shifts.
-        center : tuple or None
-            Approximate reference disk center ``(ky, kx)``. Defaults to the
-            geometric k-space center ``((ky - 1)/2, (kx - 1)/2)``. When
+        center : (Ky, Kx), 'midpoint' or None
+            Reference center in pixels. Defaults to the current beam center
+            or the geometric midpoint. ``'midpoint'`` ignores stored metadata. When
             ``fit_radius=True`` or ``radius_range`` is provided, this center is
             refined on the representative diffraction pattern before aligning
             individual diffraction patterns.
@@ -5519,8 +5672,9 @@ class HyperData:
             representative diffraction pattern before aligning all diffraction
             patterns.
         radius_range : tuple or sequence or None
-            Candidate radii used when ``fit_radius=True``. A two-value tuple is
-            interpreted as ``(r_min, r_max)`` and sampled by ``radius_step``.
+            Providing candidate radii enables radius fitting. Two values are
+            interpreted as ``(r_min, r_max)`` and sampled by ``radius_step``
+            (up to 100,000 candidates).
             A longer sequence is used directly as the candidate radii. If None,
             a local radius search around ``r_center`` is used.
         radius_step : float
@@ -5545,7 +5699,44 @@ class HyperData:
             ``template='negative_trench'``. Negative values are usually useful.
         gaussian_sigma : float or None
             Standard deviation for ``template='gaussian'``. If None, defaults
-            to ``r_center / 2`` for each tested radius.
+            to half the candidate radius. A fixed sigma requires a fixed
+            radius: otherwise every Gaussian template would be identical.
+        progress : bool, optional
+            Show progress during alignment. Set False for batch processing.
+        return_diagnostics : bool
+            Return ``(aligned, diagnostics)``. Use ``diagnostics.show()`` to
+            inspect displacements, match quality, flags and the common crop.
+        reject_outliers : bool
+            Exclude unusual fitted positions from the crop and center
+            statistics. Default False: real motion may be unusual. Rejected
+            patterns are retained, shifted using the median accepted center
+            and not refined. A poor fit cannot be recovered this way.
+        outlier_sigma : float
+            For at least four usable fits, flag distances from the coordinate
+            median above median distance plus ``max(1, 1.4826 * sigma * MAD)``
+            pixels. MAD is the median absolute deviation of the distances.
+        min_score : float or None
+            Optional normalized correlation threshold in [-1, 1] for disk
+            templates. Lower scores are excluded before outlier detection
+            even when ``reject_outliers=False``. Not applicable to COM.
+        refinement : {'auto', 'quadratic', 'centroid'}
+            Subpixel location of a template-correlation maximum. The default
+            uses a weighted centroid below radius 3 px and a local quadratic
+            otherwise. Choose ``'quadratic'`` to try a surface fit even for
+            small smooth peaks, or ``'centroid'`` for a weighted centroid
+            at every radius. Invalid quadratic maxima fall back to centroid.
+            Applies to the reference and every pattern, including refits.
+            This is independent of ``iterations``. COM uses neither choice.
+
+        Returns
+        -------
+        HyperData or (HyperData, AlignmentDiagnostics)
+            A new aligned dataset with the same scan axes and updated beam
+            metadata. Missing fits do not restrict the common crop. Such
+            patterns use the reference location, are excluded from center
+            statistics and counted in ``center_beam_metadata['missing_fit_count']``.
+            Rejected measurements are counted separately. If no beam can be
+            used, alignment raises ValueError. See also :meth:`preview_alignment`.
 
         Notes
         -----
@@ -5555,588 +5746,53 @@ class HyperData:
         blobby than disk-like. Negative trench template matching is better when
         the central beam is disk-like with a clear edge, especially when the
         local background is sloped or slowly varying.
+
+        Normalized correlation scores the best integer position, before
+        subpixel refinement. Check ``diagnostics.quadratic_mask`` to see
+        which initial fits used the quadratic solver. The fitted radius
+        describes the best sampled template, not an independently calibrated
+        physical beam edge. Both center refinement and correlation are local
+        when ``search_radius`` is specified.
+
+        Neighboring equal maxima in one 2-by-2 pixel area are refined
+        together. For tied maxima farther apart, prefer the closest to
+        the search center and break remaining ties in row-major order.
+        Check ``diagnostics.ambiguous_mask`` and ``reference_ambiguous``:
+        these warn about numerical ties, not all competing diffraction spots.
+
+        When fitting the radius, check ``center_beam_metadata`` for
+        ``radius_sample_bounds_px`` and ``radius_fit_position``. The latter
+        is ``'lower'``, ``'upper'``, ``'interior'`` or ``'single'`` for one
+        distinct sampled radius. An endpoint is a reason to inspect the
+        reference and radius range, not to expand the translation search:
+        a different bright spot can also match the template.
         """
 
-        if self.ndim != 4:
-            raise ValueError("alignment currently requires a 4D dataset.")
-        if not isinstance(method, str):
-            raise ValueError("method must be 'com', 'disk', or 'template'.")
-
-        method = method.lower()
-        if method in ('center_of_mass', 'centre_of_mass'):
-            method = 'com'
-        elif method in ('circle', 'template_matching', 'template'):
-            method = 'disk'
-        if method not in ('com', 'disk'):
-            raise ValueError("method must be 'com', 'disk', or 'template'.")
-        if radius_reference_dp is not None and method != 'disk':
-            raise ValueError(
-                "radius_reference_dp is only valid with method='disk' or "
-                "method='template'."
-            )
-        try:
-            iterations = int(iterations)
-        except (TypeError, ValueError):
-            raise ValueError("iterations must be a positive integer.")
-        if iterations < 1:
-            raise ValueError("iterations must be a positive integer.")
-
-        y, x, ky, kx = self.shape
-        if center is None:
-            center = ((ky - 1) / 2, (kx - 1) / 2)
-        center_y, center_x = tuple(float(v) for v in center)
-        if search_radius is not None and float(search_radius) < 0:
-            raise ValueError("search_radius must be non-negative or None.")
-
-        def _normalize_alignment_template_name(template_name):
-            if not isinstance(template_name, str):
-                raise ValueError(
-                    "template must be 'disk', 'negative_trench', or 'gaussian'."
-                )
-            normalized = template_name.strip().lower().replace('-', '_')
-            if normalized in ('disk', 'circle', 'filled_disk'):
-                return 'disk'
-            if normalized in (
-                'negative_trench',
-                'neg_trench',
-                'disk_trench',
-                'trench',
-            ):
-                return 'negative_trench'
-            if normalized in ('gaussian', 'gauss'):
-                return 'gaussian'
-            raise ValueError(
-                "template must be 'disk', 'negative_trench', or 'gaussian'."
-            )
-
-        template = _normalize_alignment_template_name(template)
-        if method == 'com' and template != 'disk':
-            raise ValueError(
-                "template is only used with method='disk' or method='template'."
-            )
-        if (
-            not np.isscalar(trench_width)
-            or not np.isfinite(trench_width)
-            or float(trench_width) <= 0
-        ):
-            raise ValueError("trench_width must be a positive finite scalar.")
-        if not np.isscalar(kernel_amp) or not np.isfinite(kernel_amp):
-            raise ValueError("kernel_amp must be a finite scalar.")
-        if not np.isscalar(trench_amp) or not np.isfinite(trench_amp):
-            raise ValueError("trench_amp must be a finite scalar.")
-        if gaussian_sigma is not None and (
-            not np.isscalar(gaussian_sigma)
-            or not np.isfinite(gaussian_sigma)
-            or float(gaussian_sigma) <= 0
-        ):
-            raise ValueError("gaussian_sigma must be positive, finite, or None.")
-
-        def _normalize_template_kernel(kernel):
-            kernel = np.asarray(kernel, dtype=float)
-            kernel -= np.mean(kernel)
-            norm = np.linalg.norm(kernel)
-            if norm <= 0:
-                raise ValueError(
-                    "The selected alignment template has zero contrast after "
-                    "normalization. Adjust r_center or template parameters."
-                )
-            return kernel / norm
-
-        def _alignment_template(radius):
-            radius = float(radius)
-            if radius <= 0:
-                raise ValueError("r_center must be positive.")
-            half_size = int(np.ceil(radius))
-            if template == 'negative_trench':
-                half_size = int(np.ceil(radius + float(trench_width)))
-            elif template == 'gaussian':
-                sigma = (
-                    float(gaussian_sigma)
-                    if gaussian_sigma is not None
-                    else max(float(radius) / 2.0, 1e-6)
-                )
-                half_size = max(1, int(np.ceil(3 * sigma)))
-
-            coords = np.arange(-half_size, half_size + 1)
-            yy, xx = np.meshgrid(coords, coords, indexing='ij')
-            rr = np.hypot(yy, xx)
-
-            if template == 'disk':
-                kernel = (rr <= radius).astype(float)
-            elif template == 'negative_trench':
-                kernel = np.zeros_like(rr, dtype=float)
-                kernel[rr <= radius] = float(kernel_amp)
-                trench_mask = (rr > radius) & (
-                    rr <= radius + float(trench_width)
-                )
-                kernel[trench_mask] = float(trench_amp)
-            else:
-                sigma = (
-                    float(gaussian_sigma)
-                    if gaussian_sigma is not None
-                    else max(float(radius) / 2.0, 1e-6)
-                )
-                kernel = np.exp(-(rr**2) / (2 * sigma**2))
-
-            return _normalize_template_kernel(kernel)
-
-        def _candidate_template_radii():
-            step = float(radius_step)
-            if step <= 0:
-                raise ValueError("radius_step must be positive.")
-
-            if radius_range is None:
-                span = max(2.0, 0.25 * float(r_center))
-                r_min = max(1.0, float(r_center) - span)
-                r_max = float(r_center) + span
-                return np.arange(r_min, r_max + 0.5 * step, step)
-
-            radii = np.asarray(radius_range, dtype=float).ravel()
-            if radii.size == 2:
-                r_min, r_max = radii
-                if r_min > r_max:
-                    r_min, r_max = r_max, r_min
-                radii = np.arange(r_min, r_max + 0.5 * step, step)
-
-            radii = radii[np.isfinite(radii) & (radii > 0)]
-            if radii.size == 0:
-                raise ValueError("radius_range must contain positive radii.")
-            return radii
-
-        def _search_bounds(center_value, search_radius_value, radius, shape=None):
-            if shape is None:
-                shape = (ky, kx)
-            shape_y, shape_x = tuple(int(v) for v in shape)
-            if search_radius_value is None:
-                return 0, shape_y, 0, shape_x
-
-            cy, cx = tuple(float(v) for v in center_value)
-            search_extent = float(search_radius_value) + int(np.ceil(radius)) + 2
-            y0 = max(0, int(np.floor(cy - search_extent)))
-            y1 = min(shape_y, int(np.ceil(cy + search_extent)) + 1)
-            x0 = max(0, int(np.floor(cx - search_extent)))
-            x1 = min(shape_x, int(np.ceil(cx + search_extent)) + 1)
-
-            if y0 >= y1 or x0 >= x1:
-                raise ValueError(
-                    "search_radius neighborhood does not overlap the "
-                    "diffraction pattern."
-                )
-            return y0, y1, x0, x1
-
-        def _normalized_template_correlation(dp_region, template):
-            corr = fftconvolve(dp_region, template[::-1, ::-1], mode='same')
-            n_pix = template.size
-            # A box filter gives the same zero-padded support sums without two FFTs.
-            local_sum = uniform_filter(
-                dp_region, size=template.shape, mode='constant', cval=0.0
-            ) * n_pix
-            local_sum_sq = uniform_filter(
-                dp_region**2, size=template.shape, mode='constant', cval=0.0
-            ) * n_pix
-            local_energy = local_sum_sq - (local_sum**2 / n_pix)
-            local_energy = np.maximum(local_energy, 0)
-            denom = np.sqrt(local_energy)
-            return np.divide(
-                corr,
-                denom,
-                out=np.zeros_like(corr, dtype=float),
-                where=denom > 0,
-            )
-
-        def _integer_template_match(dp, radius, search_radius_value=None,
-                                    center_value=None, template=None):
-            if center_value is None:
-                center_value = (center_y, center_x)
-            dp = np.asarray(dp)
-            if dp.ndim != 2:
-                raise ValueError("Template matching requires a 2D diffraction pattern.")
-            pattern_ky, pattern_kx = dp.shape
-
-            if template is None:
-                template = _alignment_template(radius)
-            template_extent = (max(template.shape) - 1) / 2.0
-
-            y0, y1, x0, x1 = _search_bounds(
-                center_value,
-                search_radius_value,
-                template_extent,
-                shape=(pattern_ky, pattern_kx),
-            )
-            dp_region = np.asarray(dp[y0:y1, x0:x1], dtype=float)
-            corr_region = _normalized_template_correlation(dp_region, template)
-
-            if search_radius_value is not None:
-                search_mask = make_mask(
-                    (center_value[0] - y0, center_value[1] - x0),
-                    float(search_radius_value),
-                    mask_dim=corr_region.shape,
-                )
-                if not np.any(search_mask):
-                    raise ValueError(
-                        "search_radius neighborhood contains no valid "
-                        "diffraction-pattern coordinates."
-                    )
-                corr_region = np.where(search_mask, corr_region, -np.inf)
-
-            local_max_idx = np.unravel_index(
-                np.nanargmax(corr_region),
-                corr_region.shape,
-            )
-            max_idx = (local_max_idx[0] + y0, local_max_idx[1] + x0)
-
-            return corr_region, max_idx, corr_region[local_max_idx], (y0, x0)
-
-        def _resolve_radius_reference_dp():
-            if radius_reference_dp is None:
-                representative = self.get_dp(operation=radius_operation)
-                source_label = f"operation='{radius_operation}'"
-            else:
-                representative = radius_reference_dp
-                source_label = 'radius_reference_dp'
-
-            representative_dp = (
-                representative.array
-                if hasattr(representative, 'array')
-                else np.asarray(representative)
-            )
-            representative_dp = np.asarray(representative_dp)
-            if representative_dp.shape != (ky, kx):
-                raise ValueError(
-                    f"The radius-fitting reference from {source_label} must "
-                    "be a single 2D diffraction "
-                    f"pattern with shape {(ky, kx)}; got "
-                    f"{representative_dp.shape}."
-                )
-            if np.iscomplexobj(representative_dp):
-                raise TypeError(
-                    f"The radius-fitting reference from {source_label} must "
-                    "be real-valued; complex diffraction patterns are not "
-                    "supported for radius fitting."
-                )
-            if not np.all(np.isfinite(representative_dp)):
-                raise ValueError(
-                    f"The radius-fitting reference from {source_label} must "
-                    "contain only finite values."
-                )
-            return representative_dp.astype(float, copy=False), source_label
-
-        def _fit_template_radius():
-            representative_dp, source_label = _resolve_radius_reference_dp()
-            radii = _candidate_template_radii()
-
-            best_radius = float(radii[0])
-            best_center = (center_y, center_x)
-            best_score = -np.inf
-            for candidate_radius in radii:
-                _, match_center, score, _ = _integer_template_match(
-                    representative_dp,
-                    candidate_radius,
-                    search_radius_value=search_radius,
-                    center_value=(center_y, center_x),
-                )
-                if score > best_score:
-                    best_score = score
-                    best_radius = float(candidate_radius)
-                    best_center = match_center
-
-            return best_radius, best_center, best_score, source_label
-
-        def _fit_disk_centers(array, reference_center):
-            fit_y = np.zeros((y, x), dtype=float)
-            fit_x = np.zeros_like(fit_y)
-            pattern_ky, pattern_kx = array.shape[-2:]
-
-            pattern_search_radius = search_radius
-            center_template = _alignment_template(effective_r_center)
-
-            for i in tqdm(range(y), desc=f"Template-matching {template} centers"):
-                for j in range(x):
-                    corr, max_idx, _, corr_origin = _integer_template_match(
-                        array[i, j],
-                        effective_r_center,
-                        search_radius_value=pattern_search_radius,
-                        center_value=reference_center,
-                        template=center_template,
-                    )
-
-                    refine_radius = max(2, int(np.ceil(effective_r_center / 4)))
-                    y0 = max(0, max_idx[0] - refine_radius - corr_origin[0])
-                    y1 = min(
-                        corr.shape[0], max_idx[0] + refine_radius + 1 - corr_origin[0]
-                    )
-                    x0 = max(0, max_idx[1] - refine_radius - corr_origin[1])
-                    x1 = min(
-                        corr.shape[1], max_idx[1] + refine_radius + 1 - corr_origin[1]
-                    )
-                    patch = corr[y0:y1, x0:x1]
-                    finite_mask = np.isfinite(patch)
-                    if not np.any(finite_mask):
-                        fit_y[i, j] = np.clip(reference_center[0], 0, pattern_ky - 1)
-                        fit_x[i, j] = np.clip(reference_center[1], 0, pattern_kx - 1)
-                        continue
-
-                    finite_patch = np.where(finite_mask, patch, np.nan)
-                    finite_min = np.min(patch[finite_mask])
-                    weights = finite_patch - finite_min
-                    weights = np.nan_to_num(weights, nan=0.0)
-
-                    total = np.sum(weights)
-                    if total > 0:
-                        yy, xx = np.indices(weights.shape)
-                        fit_y[i, j] = (
-                            corr_origin[0] + y0 + np.sum(yy * weights) / total
-                        )
-                        fit_x[i, j] = (
-                            corr_origin[1] + x0 + np.sum(xx * weights) / total
-                        )
-                    else:
-                        fit_y[i, j], fit_x[i, j] = max_idx
-
-            return fit_y, fit_x
-
-        def _common_centered_crop_shape(fit_y, fit_x):
-            max_heights = np.zeros_like(fit_y, dtype=int)
-            max_widths = np.zeros_like(fit_x, dtype=int)
-
-            for i in range(y):
-                for j in range(x):
-                    cy = int(np.clip(round(fit_y[i, j]), 0, ky - 1))
-                    cx = int(np.clip(round(fit_x[i, j]), 0, kx - 1))
-                    max_heights[i, j] = 2 * min(cy, ky - 1 - cy) + 1
-                    max_widths[i, j] = 2 * min(cx, kx - 1 - cx) + 1
-
-            out_ky = int(np.min(max_heights))
-            out_kx = int(np.min(max_widths))
-            if enforce_square:
-                out_ky = out_kx = min(out_ky, out_kx)
-            if out_ky < 2 * effective_r_center + 1 or out_kx < 2 * effective_r_center + 1:
-                print(
-                    "Warning: aligned crop is smaller than the fitted disk "
-                    "diameter for at least one diffraction pattern."
-                )
-            if out_ky <= 0 or out_kx <= 0:
-                raise ValueError("Could not determine a valid common crop shape.")
-            return out_ky, out_kx
-
-        def _crop_bounds(center_value, output_size, axis_size):
-            center_idx = int(np.clip(round(center_value), 0, axis_size - 1))
-            start = center_idx - output_size // 2
-            end = start + output_size
-            if start < 0:
-                start = 0
-                end = output_size
-            if end > axis_size:
-                end = axis_size
-                start = axis_size - output_size
-            return int(start), int(end)
-
-        def _shift_disk_centers_to_target(array, fit_y, fit_x, target_center,
-                                          desc):
-            target_y, target_x = tuple(float(v) for v in target_center)
-            pattern_ky, pattern_kx = array.shape[-2:]
-            shifted = np.zeros(
-                array.shape,
-                dtype=np.result_type(array.dtype, np.float64),
-            )
-            for i in tqdm(range(y), desc=desc):
-                for j in range(x):
-                    shift_y = target_y - fit_y[i, j]
-                    shift_x = target_x - fit_x[i, j]
-                    afine_tf = transform.AffineTransform(
-                        translation=(shift_x, shift_y)
-                    )
-                    shifted[i, j] = transform.warp(
-                        array[i, j],
-                        inverse_map=afine_tf.inverse,
-                        output_shape=(pattern_ky, pattern_kx),
-                        preserve_range=True,
-                    )
-            return shifted
-
-        radius_fit_requested = bool(
-            fit_radius
-            or radius_range is not None
-            or radius_reference_dp is not None
+        _require_pattern_axes(self.axis_names, 'alignment')
+        if not isinstance(progress, (bool, np.bool_)):
+            raise TypeError('progress must be boolean.')
+        plan = _Alignment(
+            self.shape, self.dtype, self._coordinate_metadata(),
+            r_center=r_center, iterations=iterations, center=center, method=method,
+            search_radius=search_radius, enforce_square=enforce_square,
+            fit_radius=fit_radius, radius_range=radius_range, radius_step=radius_step,
+            radius_operation=radius_operation, radius_reference_dp=radius_reference_dp,
+            template=template, trench_width=trench_width, kernel_amp=kernel_amp,
+            trench_amp=trench_amp, gaussian_sigma=gaussian_sigma,
+            return_diagnostics=return_diagnostics, reject_outliers=reject_outliers,
+            outlier_sigma=outlier_sigma, min_score=min_score, refinement=refinement,
         )
-        effective_r_center = float(r_center)
-        reference_center = (center_y, center_x)
-        radius_score = None
+        plan.configure(lambda operation: self.get_dp(operation=operation))
+        centers = None
+        if plan.method == 'disk' or plan.collect:
+            centers = plan.measure(self.array)
+            plan.plan_crop()
+        aligned = plan.apply(self.array, centers, progress=progress)
+        return plan.result(self._spawn(aligned, center_beam_metadata=plan.metadata(),
+                                       operation='alignment', parameters=plan.parameters()))
 
-        if method == 'disk':
-            if radius_fit_requested:
-                (
-                    effective_r_center,
-                    reference_center,
-                    radius_score,
-                    radius_source_label,
-                ) = _fit_template_radius()
-                print(
-                    f"Selected {template} template reference from "
-                    f"{radius_source_label}: radius={effective_r_center:.4f}, "
-                    f"center=({reference_center[0]:.4f}, {reference_center[1]:.4f}) "
-                    f"(score={radius_score:.4g})."
-                )
-
-            fit_y, fit_x = _fit_disk_centers(self.array, reference_center)
-            initial_std_center = (np.std(fit_y), np.std(fit_x))
-            initial_mean_center = (np.mean(fit_y), np.mean(fit_x))
-            print(f'Initial disk-center standard deviation (ky, kx): ({initial_std_center[0]:.4f}, {initial_std_center[1]:.4f})')
-            print(f'Initial disk center (ky, kx): ({initial_mean_center[0]:.4f}, {initial_mean_center[1]:.4f})')
-
-            out_ky, out_kx = _common_centered_crop_shape(fit_y, fit_x)
-            target_y, target_x = (out_ky - 1) / 2, (out_kx - 1) / 2
-            aligned = np.zeros(
-                (y, x, out_ky, out_kx),
-                dtype=np.result_type(self.dtype, np.float64),
-            )
-
-            print(f'Cropping diffraction patterns to common k-space shape ({out_ky}, {out_kx}).')
-            for i in tqdm(range(y), desc='Cropping and affine-aligning disks'):
-                for j in range(x):
-                    y0, y1 = _crop_bounds(fit_y[i, j], out_ky, ky)
-                    x0, x1 = _crop_bounds(fit_x[i, j], out_kx, kx)
-                    cropped = self.array[i, j, y0:y1, x0:x1]
-                    center_rel_y = fit_y[i, j] - y0
-                    center_rel_x = fit_x[i, j] - x0
-                    shift_y = target_y - center_rel_y
-                    shift_x = target_x - center_rel_x
-                    afine_tf = transform.AffineTransform(
-                        translation=(shift_x, shift_y)
-                    )
-                    aligned[i, j] = transform.warp(
-                        cropped,
-                        inverse_map=afine_tf.inverse,
-                        output_shape=(out_ky, out_kx),
-                        preserve_range=True,
-                    )
-
-            target_center = (target_y, target_x)
-            for idx in range(1, iterations):
-                fit_y, fit_x = _fit_disk_centers(aligned, target_center)
-                iter_std_center = (np.std(fit_y), np.std(fit_x))
-                iter_mean_center = (np.mean(fit_y), np.mean(fit_x))
-                print(
-                    f'Disk-center residual before iteration ({idx+1}/{iterations}) '
-                    f'standard deviation (ky, kx): '
-                    f'({iter_std_center[0]:.4f}, {iter_std_center[1]:.4f})'
-                )
-                print(
-                    f'Disk center before iteration ({idx+1}/{iterations}) '
-                    f'(ky, kx): ({iter_mean_center[0]:.4f}, '
-                    f'{iter_mean_center[1]:.4f})'
-                )
-                aligned = _shift_disk_centers_to_target(
-                    aligned,
-                    fit_y,
-                    fit_x,
-                    target_center,
-                    desc=f'Affine-aligning disk residuals ({idx+1}/{iterations})',
-                )
-
-            final_fit_y, final_fit_x = _fit_disk_centers(aligned, target_center)
-            final_std_center = (np.std(final_fit_y), np.std(final_fit_x))
-            final_mean_center = (np.mean(final_fit_y), np.mean(final_fit_x))
-            print(f'Final disk-center standard deviation (ky, kx): ({final_std_center[0]:.4f}, {final_std_center[1]:.4f})')
-            print(f'Final disk center (ky, kx): ({final_mean_center[0]:.4f}, {final_mean_center[1]:.4f})')
-
-            aligned_obj = self._spawn(
-                aligned,
-                reciprocal_units=self.reciprocal_units,
-                reciprocal_conv_factor=self.reciprocal_conv_factor,
-            )
-            aligned_obj.center_beam_metadata = _center_beam_metadata_from_pixels(
-                effective_r_center,
-                final_mean_center,
-                (out_ky, out_kx),
-                units=self.reciprocal_units,
-                conv_factor=self.reciprocal_conv_factor,
-                source='alignment',
-                alignment_method='disk',
-                template=template,
-                iterations=iterations,
-                radius_fit_requested=radius_fit_requested,
-                radius_score=radius_score,
-                reference_center_px=reference_center,
-                target_center_px=target_center,
-                initial_mean_fit_center_px=initial_mean_center,
-                initial_std_fit_center_px=initial_std_center,
-                mean_fit_center_px=final_mean_center,
-                std_fit_center_px=final_std_center,
-                original_reciprocal_shape=(ky, kx),
-                output_reciprocal_shape=(out_ky, out_kx),
-                search_radius_px=search_radius,
-                radius_range=(
-                    np.asarray(radius_range, dtype=float).tolist()
-                    if radius_range is not None
-                    else None
-                ),
-                radius_step=radius_step,
-            )
-
-            return aligned_obj
-
-        com_y, com_x = self._quickCOM(r_mask=r_center, center=center) 
-        cbed_tran = np.array(
-            self.array, dtype=np.result_type(self.dtype, np.float32), copy=True
-        )
-        cbed_tran_Obj = self._spawn(cbed_tran)
-        initial_std_com = (np.std(com_y), np.std(com_x))
-        initial_mean_com = (np.mean(com_y), np.mean(com_x))
-        std_com = initial_std_com
-        mean_com = initial_mean_com
-        
-        print(f'Initial COM standard deviation (ky, kx): ({initial_std_com[0]:.4f}, {initial_std_com[1]:.4f})')
-        print(f'Initial COM (ky, kx): ({initial_mean_com[0]:.4f}, {initial_mean_com[1]:.4f})')
-        
-        for idx in range(iterations):
-            print()
-            print(f'Processing {y} × {x} real-space positions. Iteration ({idx+1}/{iterations})...')        
-            for i in tqdm(range(y), desc = 'Alignment Progress'):
-                for j in range(x):
-                    afine_tf = transform.AffineTransform(
-                        translation=(
-                            com_x[i, j] - center_x,
-                            com_y[i, j] - center_y,
-                        )
-                    )
-                    cbed_tran[i,j,:,:] = transform.warp(
-                        cbed_tran[i,j,:,:],
-                        inverse_map=afine_tf,
-                        preserve_range=True,
-                    )
-        
-            com_y, com_x = cbed_tran_Obj._quickCOM(
-                r_mask=r_center,
-                center=center,
-            )
-            std_com = (np.std(com_y), np.std(com_x))
-            mean_com = (np.mean(com_y), np.mean(com_x))
-            
-            print(f'Iteration {idx+1} COM standard deviation (ky, kx): ({std_com[0]:.4f}, {std_com[1]:.4f})')
-            print(f'Iteration {idx+1} COM (ky, kx): ({mean_com[0]:.4f}, {mean_com[1]:.4f})')
-
-        print(f'Final COM standard deviation (ky, kx): ({std_com[0]:.4f}, {std_com[1]:.4f})')
-        print(f'Final COM (ky, kx): ({mean_com[0]:.4f}, {mean_com[1]:.4f})')
-
-        cbed_tran_Obj.center_beam_metadata = _center_beam_metadata_from_pixels(
-            r_center,
-            (center_y, center_x),
-            (ky, kx),
-            units=self.reciprocal_units,
-            conv_factor=self.reciprocal_conv_factor,
-            source='alignment',
-            alignment_method='com',
-            iterations=iterations,
-            initial_mean_fit_center_px=initial_mean_com,
-            initial_std_fit_center_px=initial_std_com,
-            mean_fit_center_px=mean_com,
-            std_fit_center_px=std_com,
-        )
-        
-        return cbed_tran_Obj
-    
-    def rotate_dps(self, angle, units='deg', order=3):
+    def rotate_dps(self, angle, units='deg', order=3, *, center=None,
+                   reshape=True, progress=True):
         """
         Rotate every diffraction pattern by a common angle.
 
@@ -6162,6 +5818,16 @@ class HyperData:
             shifts use an exact periodic roll and do not interpolate. For
             interpolated rotations, integer input is promoted to floating
             point so fractional intensities are not rounded away.
+        center : (Ky, Kx), 'midpoint' or None
+            Pivot in absolute pixels. None chooses the current beam or the
+            subpixel image midpoint. ``'midpoint'`` ignores the beam. Polar
+            data always rotate about the origin selected in ``to_polar``.
+        reshape : bool, default True
+            Expand the Cartesian canvas to accommodate the rotated pattern.
+            False keeps the original shape and pixel pivot, trimming corners.
+            Polar arrays retain their shape in either case.
+        progress : bool, default True
+            Show a single progress bar for interpolated patterns.
 
         Returns
         -------
@@ -6173,200 +5839,63 @@ class HyperData:
                 "'rotate_dps' only supports 3D stacks of diffraction patterns "
                 "or 4D-STEM datasets."
             )
-        if self.is_cepstral:
-            raise ValueError('rotate_dps is a diffraction rotation; rotate the diffraction data before EWPC.')
-        if (
-            not np.isscalar(angle)
-            or not np.isreal(angle)
-            or not np.isfinite(angle)
-        ):
-            raise ValueError("angle must be a finite scalar.")
-        if not isinstance(units, str):
-            raise ValueError("units must be 'deg' or 'rad'.")
-        if (
-            isinstance(order, (bool, np.bool_))
-            or not isinstance(order, (Integral, np.integer))
-            or not 0 <= order <= 5
-        ):
-            raise ValueError("order must be an integer from 0 to 5.")
-
-        normalized_units = units.strip().lower()
-        if normalized_units in ('deg', 'degree', 'degrees'):
-            angle_degrees = float(angle)
-        elif normalized_units in ('rad', 'radian', 'radians'):
-            angle_degrees = float(np.degrees(angle))
-        else:
-            raise ValueError("units must be 'deg' or 'rad'.")
-
-        if self.is_polar:
-            metadata = self.polar_metadata or {}
-            axis_order = tuple(
-                metadata.get('axis_order', ('radius', 'theta'))
-            )
-            if axis_order != ('radius', 'theta'):
-                raise ValueError(
-                    "Polar rotation requires the last two axes to be ordered "
-                    "as ('radius', 'theta')."
-                )
-
-            n_theta = self.shape[-1]
-            try:
-                theta_range = np.asarray(
-                    metadata.get('theta_range', (0.0, 360.0)),
-                    dtype=float,
-                )
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    "polar_metadata['theta_range'] must contain two finite "
-                    "numeric values."
-                ) from exc
-            if theta_range.shape != (2,) or not np.all(
-                np.isfinite(theta_range)
-            ):
-                raise ValueError(
-                    "polar_metadata['theta_range'] must contain two finite "
-                    "numeric values."
-                )
-            theta_start, theta_stop = theta_range
-            theta_span = theta_stop - theta_start
-            if not np.isclose(theta_span, 360.0):
-                raise ValueError(
-                    "Periodic polar rotation requires a full 360-degree "
-                    "angular range ordered from lower to higher angle."
-                )
-
-            theta_step = float(
-                metadata.get('theta_step', theta_span / n_theta)
-            )
-            if not np.isfinite(theta_step) or theta_step <= 0:
-                raise ValueError(
-                    "polar_metadata['theta_step'] must be positive and finite."
-                )
-            expected_step = theta_span / n_theta
-            if not np.isclose(theta_step, expected_step):
-                raise ValueError(
-                    "polar_metadata['theta_step'] is inconsistent with the "
-                    "angular axis length and theta_range."
-                )
-
-            column_shift = -angle_degrees / theta_step
-            integer_shift = int(np.rint(column_shift))
-            if np.isclose(column_shift, integer_shift):
-                new_data = np.roll(
-                    self.array,
-                    shift=integer_shift,
-                    axis=-1,
-                )
-            else:
-                working_dtype = np.result_type(self.dtype, np.float32)
-                shift_vector = (0.0,) * (self.ndim - 1) + (column_shift,)
-                new_data = ndimage.shift(
-                    self.array.astype(working_dtype, copy=False),
-                    shift=shift_vector,
-                    order=int(order),
-                    mode='grid-wrap',
-                    prefilter=order > 1,
-                )
-
-            geometry = _transform_geometry(
-                dict(self._coordinate_metadata(), rq_calibration=self.rq_calibration),
-                self.shape, new_data.shape, 'rotation', angle_degrees=angle_degrees,
-            )
-            return self._spawn(new_data, **geometry)
-
-        output_dtype = (
-            self.dtype if order == 0
-            else np.result_type(self.dtype, np.float32)
+        _require_pattern_axes(self.axis_names, 'rotate_dps')
+        degrees, shape, matrix, offset = _rotation_plan(
+            self.pattern_shape, self._coordinate_metadata(), angle, units,
+            order, center, reshape,
         )
-        if self.ndim == 4:
-            y_size, x_size = self.shape[:2]
-            output_shape = rotate(
-                self.array[0, 0].astype(output_dtype, copy=False),
-                angle_degrees,
-                order=int(order),
-            ).shape
-            new_data = np.zeros(
-                (y_size, x_size, *output_shape),
-                dtype=output_dtype,
+        if self.is_polar and (isinstance(offset, int) or order == 0):
+            # Nearest sampling at a half sample chooses the larger source index.
+            shift = -int(np.floor(-offset + .5))
+            new_data = np.roll(self.array, shift=shift, axis=-1)
+        elif order == 0:
+            y, x = np.ogrid[:shape[0], :shape[1]]
+            coords = np.stack([row[0] * y + row[1] * x + displacement
+                               for row, displacement in zip(matrix, offset)])
+            new_data = _resample_patterns(
+                self.array, coords, order=0, fill_value=0, clip=False, progress=progress,
+                description='Rotating diffraction patterns',
             )
-
-            iterator = np.ndindex(y_size, x_size)
-            iterator = tqdm(
-                iterator,
-                total=y_size * x_size,
-                desc='Rotating Diffraction Patterns',
-            )
-            for y_idx, x_idx in iterator:
-                new_data[y_idx, x_idx] = rotate(
-                    self.array[y_idx, x_idx].astype(output_dtype, copy=False),
-                    angle_degrees,
-                    order=int(order),
-                )
         else:
-            n_patterns = self.shape[0]
-            output_shape = rotate(
-                self.array[0].astype(output_dtype, copy=False),
-                angle_degrees,
-                order=int(order),
-            ).shape
-            new_data = np.zeros(
-                (n_patterns, *output_shape),
-                dtype=output_dtype,
-            )
-
-            for idx in tqdm(
-                range(n_patterns),
-                desc='Rotating Diffraction Patterns',
-            ):
-                new_data[idx] = rotate(
-                    self.array[idx].astype(output_dtype, copy=False),
-                    angle_degrees,
-                    order=int(order),
-                )
-
+            dtype = np.result_type(self.dtype, np.float32)
+            new_data = np.empty(self.scan_shape + shape, dtype=dtype)
+            indices = np.ndindex(self.scan_shape)
+            if progress:
+                indices = tqdm(indices, total=prod(self.scan_shape), desc='Rotating diffraction patterns')
+            for index in indices:
+                pattern = self.array[index].astype(dtype, copy=False)
+                if self.is_polar:
+                    ndimage.shift(pattern, (0, offset), output=new_data[index],
+                                  order=int(order), mode='grid-wrap', prefilter=order > 1)
+                else:
+                    affine_transform(pattern, matrix, offset=offset, output=new_data[index],
+                                     order=int(order), mode='constant', prefilter=order > 1)
         geometry = _transform_geometry(
             dict(self._coordinate_metadata(), rq_calibration=self.rq_calibration),
-            self.shape, new_data.shape, 'rotation', angle_degrees=angle_degrees,
+            self.shape, new_data.shape, 'rotation', angle_degrees=degrees,
+            inverse_matrix=matrix, offset=offset,
         )
-        return self._spawn(new_data, **geometry)
-    
+        return self._spawn(new_data, **geometry, operation='rotate_dps',
+                           parameters=dict(angle=angle, units=units, order=order, center=center, reshape=reshape))
+
     def _normalization_input(self, method, operation):
-        """Validate intensity data and promote it before normalization math."""
-        if method not in ('global', 'local'):
-            raise ValueError("method must be 'global' or 'local'.")
+        """Validate intensity data and promote it before computing the EWPC."""
         arr = np.asarray(self.array)
-        if arr.size == 0 or arr.dtype.kind not in 'biuf':
-            raise ValueError(
-                f"{operation} requires a nonempty, real-valued numeric array."
-            )
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"{operation} requires finite input values.")
-        if method == 'local' and arr.ndim < 2:
-            raise ValueError("Local normalization requires at least 2 dimensions.")
-        axes = None if method == 'global' else (-2, -1)
-        return arr.astype(np.result_type(arr.dtype, np.float32), copy=False), axes
+        _validate_intensity(arr, method, operation)
+        return arr.astype(np.result_type(arr.dtype, np.float32), copy=False), (
+            None if method == 'global' else (-2, -1)
+        )
 
     def standardize(self, method='local'):
-        """
-        Standardize the dataset using NumPy.
-    
-        Supports both 4D data (A, B, C, D) and 3D data (N, A, B):
-    
-        - For 4D data, the last two axes (C, D) are treated as the diffraction
-          pattern dimensions, and the first two (A, B) as the real-space grid.
-        - For 3D data, the last two axes (A, B) are treated as the diffraction
-          pattern dimensions, and the first axis (N) indexes patterns.
-    
+        """Center intensities and scale by the population standard deviation.
+
         Parameters
         ----------
-        method : str, optional
-            The standardization method to use. Options are:
-            - 'global': Standardize the dataset globally
-              (entire dataset has zero mean and unit variance).
-            - 'local': Standardize each individual image in the dataset
-              (each pattern on the last two axes has zero mean and unit variance).
-            Default is 'local'.
-    
+        method : {'local', 'global'}, default 'local'
+            Use ``'local'`` to standardize each image over the last two axes
+            independently. These are ``(Ky, Kx)`` for a Cartesian scan or
+            stack. Use ``'global'`` for one mean and deviation over all values.
+
         Returns
         -------
         HyperData
@@ -6383,38 +5912,21 @@ class HyperData:
             or contains NaN/infinity, or local standardization is applied to
             data with fewer than 2 dimensions.
         """
-        arr, axes = self._normalization_input(method, 'standardize')
-        stats_dtype = np.result_type(arr.dtype, np.float64)
-        mean = np.mean(arr, axis=axes, dtype=stats_dtype, keepdims=True)
-        std = np.std(arr, axis=axes, dtype=stats_dtype, keepdims=True)
-        standardized_tensor = np.zeros_like(arr)
-        # Only zero-variance patterns are special; do not bias every divisor.
-        np.divide(
-            arr - mean, std, out=standardized_tensor, where=std != 0,
+        return self._spawn(
+            _rescale_intensity(self.array, method, 'standardize'), preserve_unfold=True,
+            operation='standardize', parameters=dict(method=method),
         )
-        return self._spawn(standardized_tensor, preserve_unfold=True)
 
     def normalize(self, method='global'):
-        """
-        Normalize the dataset to the range [0, 1] using NumPy.
-    
-        Supports both 4D data (A, B, C, D) and 3D data (N, A, B):
-    
-        - For 4D data, the last two axes (C, D) are treated as the diffraction
-          pattern dimensions, and the first two (A, B) as the real-space grid.
-        - For 3D data, the last two axes (A, B) are treated as the diffraction
-          pattern dimensions, and the first axis (N) indexes patterns.
-    
+        """Rescale intensities to [0, 1] by subtracting the minimum and dividing by the range.
+
         Parameters
         ----------
-        method : str, optional
-            The normalization method to use. Options are:
-            - 'global': Normalize using the global minimum and maximum of the
-              entire dataset (one min/max for the whole array).
-            - 'local': Normalize each individual pattern independently, using
-              min/max over the last two axes (each pattern maps to [0, 1]).
-            Default is 'global'.
-    
+        method : {'global', 'local'}, default 'global'
+            Use ``'global'`` for a single minimum and range over all values.
+            Use ``'local'`` to normalize each image independently over the
+            last two axes, ``(Ky, Kx)`` for a Cartesian scan or stack.
+
         Returns
         -------
         HyperData
@@ -6423,7 +5935,7 @@ class HyperData:
             Integer input is promoted before subtraction to avoid overflow;
             output has at least float32 precision. Calibration and unfolding
             metadata are preserved. The input is not modified.
-    
+
         Raises
         ------
         ValueError
@@ -6431,75 +5943,10 @@ class HyperData:
             or contains NaN/infinity, or local normalization is applied to
             data with fewer than 2 dimensions.
         """
-        arr, axes = self._normalization_input(method, 'normalize')
-        stats_dtype = np.result_type(arr.dtype, np.float64)
-        min_val = np.min(arr, axis=axes, keepdims=True).astype(stats_dtype)
-        max_val = np.max(arr, axis=axes, keepdims=True).astype(stats_dtype)
-        denom = max_val - min_val
-        normalized_tensor = np.zeros_like(arr)
-        np.divide(
-            arr - min_val, denom, out=normalized_tensor, where=denom != 0,
+        return self._spawn(
+            _rescale_intensity(self.array, method, 'normalize'), preserve_unfold=True,
+            operation='normalize', parameters=dict(method=method),
         )
-        return self._spawn(normalized_tensor, preserve_unfold=True)
-
-    
-    def _resolve_clip_mask(self, mask):
-        """
-        Expand a Boolean clipping mask to the complete data shape.
-
-        For data with diffraction dimensions on the last two axes, a mask
-        matching the leading dimensions selects complete diffraction patterns,
-        while a mask matching the final two dimensions selects reciprocal-space
-        pixels in every pattern. Other masks must broadcast directly to the
-        complete array shape.
-        """
-        if hasattr(mask, 'array'):
-            mask = mask.array
-        mask = np.asarray(mask)
-
-        if not np.issubdtype(mask.dtype, np.bool_):
-            raise TypeError("mask must contain Boolean values.")
-        if mask.shape == self.shape:
-            return mask
-
-        candidates = []
-        if self.ndim >= 3:
-            leading_shape = self.shape[:-2]
-            reciprocal_shape = self.shape[-2:]
-
-            if mask.shape == leading_shape:
-                expanded = mask.reshape(leading_shape + (1, 1))
-                candidates.append(
-                    ('leading', np.broadcast_to(expanded, self.shape))
-                )
-            if mask.shape == reciprocal_shape:
-                expanded = mask.reshape(
-                    (1,) * (self.ndim - 2) + reciprocal_shape
-                )
-                candidates.append(
-                    ('reciprocal', np.broadcast_to(expanded, self.shape))
-                )
-
-        if len(candidates) > 1:
-            raise ValueError(
-                f"mask shape {mask.shape} matches both the leading and "
-                "reciprocal dimensions. Make the intended domain explicit "
-                "with singleton axes, for example mask[..., None, None] for "
-                "scan positions or mask[None, None, ...] for reciprocal "
-                "pixels in 4D data."
-            )
-        if candidates:
-            return candidates[0][1]
-
-        try:
-            return np.broadcast_to(mask, self.shape)
-        except ValueError as exc:
-            raise ValueError(
-                f"mask with shape {mask.shape} cannot be applied to data with "
-                f"shape {self.shape}. Provide a full-shape mask, a mask for "
-                "the leading scan/stack dimensions, a reciprocal-space mask, "
-                "or an explicitly broadcastable Boolean mask."
-            ) from exc
 
     def clip(self, a_min=1, a_max=None, mask=None):
         """
@@ -6556,21 +6003,16 @@ class HyperData:
         if mask is None:
             return self._spawn(
                 clip_values(self.array, a_min, a_max), preserve_unfold=True,
+                operation='clip', parameters=dict(a_min=a_min, a_max=a_max),
             )
 
-        resolved_mask = self._resolve_clip_mask(mask)
-        selected_values = clip_values(
-            self.array[resolved_mask],
-            a_min,
-            a_max,
-        )
-        output_dtype = np.result_type(
-            self.array.dtype,
-            selected_values.dtype,
-        )
-        clipped = self.array.astype(output_dtype, copy=True)
-        clipped[resolved_mask] = selected_values
-        return self._spawn(clipped, preserve_unfold=True)
+        resolved_mask = _clip_mask(self.shape, mask)
+        # Probe with an empty array to respect NumPy's scalar promotion rules.
+        dtype = clip_values(np.empty(0, self.dtype), a_min, a_max).dtype
+        clipped = self.array.astype(dtype, copy=True)
+        np.clip(clipped, a_min, a_max, out=clipped, where=resolved_mask)
+        return self._spawn(clipped, preserve_unfold=True, operation='clip',
+                           parameters=dict(a_min=a_min, a_max=a_max, mask=mask))
 
     def block_direct_beam(self, radius=None, center=None, beam_units='auto',
                           fill_value=1, return_mask=False):
@@ -6588,8 +6030,8 @@ class HyperData:
             Direct-beam radius. Explicit values take precedence over stored
             ``center_beam_metadata``. If omitted, the method uses
             ``center_beam_metadata['radius_px']`` from alignment.
-        center : array-like of two floats or None, optional
-            Direct-beam center as ``(ky, kx)``. Explicit values take precedence
+        center : (Ky, Kx), 'midpoint' or None, optional
+            Direct-beam center or ``'midpoint'``. Explicit values take precedence
             over metadata. If omitted, the method uses metadata when available
             and otherwise falls back to the geometric diffraction-pattern
             center.
@@ -6621,7 +6063,8 @@ class HyperData:
                 "block_direct_beam requires a 3D stack of diffraction "
                 "patterns or a 4D-STEM dataset."
             )
-        if self.is_polar:
+        _require_pattern_axes(self.axis_names, 'block_direct_beam')
+        if self.is_polar or self.is_cepstral:
             raise ValueError(
                 "block_direct_beam currently expects Cartesian reciprocal "
                 "axes. Apply it before to_polar(), or use an explicit polar "
@@ -6647,11 +6090,15 @@ class HyperData:
                 "radius, center, and beam_units."
             )
 
-        output_dtype = np.result_type(self.array.dtype, np.asarray(fill_value).dtype)
+        output_dtype = _fill_dtype(self.array.dtype, fill_value)
         blocked = self.array.astype(output_dtype, copy=True)
         blocked[..., beam_mask] = fill_value
 
-        result = self._spawn(blocked, preserve_unfold=True)
+        result = self._spawn(
+            blocked, preserve_unfold=True, operation='block_direct_beam',
+            parameters=dict(radius_px=resolved_metadata['radius_px'],
+                            center_px=resolved_metadata['center_px'], fill_value=fill_value),
+        )
         resolved_metadata.update({
             'source': 'block_direct_beam',
             'fill_value': fill_value,
@@ -6798,6 +6245,7 @@ class HyperData:
             )
             return self._spawn(
                 self.array[y0r:y1r, x0r:x1r], real_origin=new_origin,
+                operation='crop', parameters=dict(real_bounds_px=(ylim_range, xlim_range)),
             )
     
         # --- Reciprocal-space limits (allow floats for subpixel cropping) ---
@@ -6830,17 +6278,7 @@ class HyperData:
                 f"y in [{y0}, {y1}), x in [{x0}, {x1}), shape ({Ky}, {Kx})"
             )
     
-        subpixel = not all(
-            float(value).is_integer() for value in kylim_range + kxlim_range
-        )
-    
-        # Natural reciprocal-space shape from the slice
-        natural_kshape = (y1 - y0, x1 - x0)
-    
         kshape = _reciprocal_crop_shape(kylim_range, kxlim_range, kshape)
-    
-        if kshape is not None and kshape[0] != kshape[1]:
-            print(f"Warning: Non-square diffraction pattern shape {kshape}. Proceeding anyway.")
     
         # --- Crop in real space first ---
         y0r, y1r = ylim_range
@@ -6848,7 +6286,6 @@ class HyperData:
         subarray = self.array[y0r:y1r, x0r:x1r]
     
         # The shared sampler uses actual fractional bounds, never a resized slice.
-        needs_k_resize = subpixel or kshape != natural_kshape
         cropped = _resample_reciprocal_crop(
             subarray, kylim_range, kxlim_range, kshape,
         )
@@ -6902,52 +6339,19 @@ class HyperData:
             real_bounds=(ylim_range, xlim_range),
             reciprocal_bounds=(kylim_range, kxlim_range),
         )
-        return self._spawn(cropped, **geometry)
+        return self._spawn(cropped, **geometry, operation='crop',
+                           parameters=dict(real_bounds_px=(ylim_range, xlim_range),
+                                           reciprocal_bounds_px=(kylim_range, kxlim_range)))
 
     # Private method: helper function for the 'alignment' method
     def _quickCOM(self, r_mask=5, center=None):
-        """Return masked (ky, kx) centers of mass for every diffraction pattern.
-
-        A circular radius or ``(inner, outer)`` ring is accepted. Empty or
-        zero-intensity regions retain the historical center value of zero.
-        """
-
-        y, x, ky, kx = np.shape(self.array)
-        if center is None:
-            center_y, center_x = (ky - 1) / 2, (kx - 1) / 2
-        else:
-            center_y, center_x = tuple(float(v) for v in center)
-
-        if type(r_mask) == tuple:
-            inner_mask = make_mask((center_y, center_x), r_mask[0], mask_dim=(ky, kx), invert=True)
-            outer_mask = make_mask((center_y, center_x), r_mask[1], mask_dim=(ky, kx))
-            mask = np.logical_and(inner_mask, outer_mask)
-            
-        else:
-            mask = make_mask((center_y, center_x), r_mask, mask_dim=(ky, kx))
-        
-        ap2_y = np.zeros((y, x), dtype=float)
-        ap2_x = np.zeros_like(ap2_y)
-        rows, cols = np.nonzero(mask)
-        if rows.size == 0:
-            return ap2_y, ap2_x
-
-        y0, y1 = rows.min(), rows.max() + 1
-        x0, x1 = cols.min(), cols.max() + 1
-        region = self.array[:, :, y0:y1, x0:x1]
-        local_mask = mask[y0:y1, x0:x1]
-        mass = np.einsum('ijab,ab->ij', region, local_mask, dtype=float)
-        y_moment = np.einsum(
-            'ijab,ab->ij', region,
-            local_mask * np.arange(y0, y1)[:, None], dtype=float,
+        """Return masked (Ky, Kx) moments; empty regions retain the historical zero."""
+        location, _ = _beam_center_pixels(
+            self.pattern_shape, self.center_beam_metadata, self.reciprocal_conv_factor,
+            center=center,
         )
-        x_moment = np.einsum(
-            'ijab,ab->ij', region,
-            local_mask * np.arange(x0, x1)[None, :], dtype=float,
-        )
-        np.divide(y_moment, mass, out=ap2_y, where=mass != 0)
-        np.divide(x_moment, mass, out=ap2_x, where=mass != 0)
-        return ap2_y, ap2_x
+        centers = _com_centers(self.array, location, r_mask, missing=0)
+        return centers[..., 0], centers[..., 1]
     
     def fix_elliptical_distortions(self, r=None, R=None, interp_method='linear', 
                                    show_ellipse=False, return_fix=True, **kwargs):
@@ -7028,6 +6432,8 @@ class HyperData:
         identity = np.isclose(a, b, rtol=0, atol=1e-12)
         corrected_data = self._spawn(
             corrected_data,
+            operation='fix_elliptical_distortions',
+            parameters=dict(r=r, R=R, interp_method=interp_method, fitted_ellipse=params),
             reciprocal_units=self.reciprocal_units if identity else None,
             reciprocal_conv_factor=self.reciprocal_conv_factor if identity else None,
             center_beam_metadata=self.center_beam_metadata if identity else None,
@@ -7280,6 +6686,7 @@ class HyperData:
             empty or non-real intensity data. Convert polar data to Cartesian
             first; an FFT over radius and angle is not Cartesian EWPC.
         """
+        _require_pattern_axes(self.axis_names, 'get_ewpc')
         if self.is_polar or self.is_cepstral:
             raise ValueError('EWPC requires Cartesian diffraction data, not polar or cepstral data.')
         if (
@@ -7292,6 +6699,7 @@ class HyperData:
         cepstrum = np.abs(fftshift(fft2(np.log(np.maximum(array, a_min)), axes=(-2, -1)), axes=(-2, -1)))
         return self._spawn(
             cepstrum, reciprocal_units=None, reciprocal_conv_factor=None,
+            operation='get_ewpc', parameters=dict(a_min=a_min),
             polar_metadata=None, center_beam_metadata=None, rq_calibration=None,
             cepstral_metadata={
                 'transform': 'ewpc',
@@ -7665,6 +7073,7 @@ class HyperData:
         >>> mean_dp = data.get_dp(mask=cluster_mask, working_memory_mb=64)
         >>> std_dp = data.get_dp(operation='std', working_memory_mb=64)
         """
+        _require_pattern_axes(self.axis_names, 'get_dp')
         result = _get_dp_array(
             self.array, y, x, mask, operation, selection_units=selection_units,
             real_units=self.real_units, real_conv_factor=self.real_conv_factor,
@@ -7713,6 +7122,7 @@ class HyperData:
         is updated, or invalidated when its shape no longer represents it.
         Resizing changes geometry and does not retain unfolding undo metadata.
         """
+        _require_pattern_axes(self.axis_names, 'resize')
         axes, output_shape = _resize_spec(self.shape, shape, domain)
         method = method.lower() if isinstance(method, str) else method
         resized = _resize_array(
@@ -7723,7 +7133,8 @@ class HyperData:
         metadata = _transform_geometry(
             self._coordinate_metadata(), self.shape, output_shape, 'resize', domain=domain.lower(), method=method,
         )
-        return self._spawn(resized, **metadata)
+        return self._spawn(resized, **metadata, operation='resize',
+                           parameters=dict(domain=domain.lower(), shape=shape, method=method))
 
     def _coordinate_metadata(self):
         """Collect current geometry without copying or describing array values."""
@@ -7788,6 +7199,7 @@ class HyperData:
         return self.resize(output_shape, domain=domain, method='area')
     
     def virtual_image(self, annulus=None, *, radius=None, centers=None,
+                      center=None, include_outer=False, polar_weighting='samples',
                       mask=None, theta_range=None, detector_units='auto',
                       axis_units='auto', vmin=None, vmax=None,
                       grid=True, num_div=10, plot_mask=False,
@@ -7817,10 +7229,21 @@ class HyperData:
         Parameters
         ----------
         annulus : array-like of two floats or None, optional
-            Inner and outer detector radii. Interpreted according to
-            ``detector_units``. For Cartesian data the annulus is centered at
-            the diffraction origin. For polar data it selects a radial ``kr``
-            interval.
+            Inner and outer radii in ``detector_units``. Selects
+            ``inner <= r < outer``, including on a polar grid.
+        center : (Ky, Kx), 'midpoint' or None, optional
+            Origin of a Cartesian annulus, always in absolute pixel coordinates.
+            None uses the current beam center, then the subpixel midpoint.
+            Use ``'midpoint'`` to explicitly ignore beam metadata. For polar data
+            choose the origin in ``to_polar``, not here.
+        include_outer : bool, default False
+            Include samples exactly on the outer radius (legacy behavior).
+            Boundaries have zero area for area-weighted integration.
+        polar_weighting : {'samples', 'area'}, default 'samples'
+            For a polar annulus, sum selected samples or integrate each
+            sample's intersected cell area in original Cartesian pixel units.
+            Area weighting accounts for angular oversampling near the origin;
+            interpolation means it is not an exact inverse of ``to_polar``.
         radius : float or array-like of floats or None, optional
             Radius of each Cartesian circular detector. Interpreted according
             to ``detector_units``. A scalar is applied to every center;
@@ -7904,8 +7327,10 @@ class HyperData:
         ... )
         >>> image = data.virtual_image(mask=detector_weights)
         """
+        _require_pattern_axes(self.axis_names, 'virtual_image')
         return _virtual_image(
             self.array, annulus, radius=radius, centers=centers, mask=mask,
+            center=center, include_outer=include_outer, polar_weighting=polar_weighting,
             theta_range=theta_range, detector_units=detector_units,
             axis_units=axis_units, vmin=vmin, vmax=vmax, grid=grid,
             num_div=num_div, plot_mask=plot_mask, grid_color=grid_color,
@@ -7918,6 +7343,8 @@ class HyperData:
                 'reciprocal_units': self.reciprocal_units,
                 'reciprocal_conv_factor': self.reciprocal_conv_factor,
                 'polar_metadata': self.polar_metadata,
+                'center_beam_metadata': self.center_beam_metadata,
+                'cepstral_metadata': self.cepstral_metadata,
             },
             real_factory=lambda array: self._spawn_real(
                 array, quantity='Virtual detector signal',
@@ -7931,7 +7358,8 @@ class HyperData:
 
     def get_braggness(self, annulus=(18.0, 50.0), *, center=None, sigma=2.0,
                       top_pixels=50, denominator_floor=1.0, scan_mask=None,
-                      nonfinite='raise', progress=False):
+                      nonfinite='raise', progress=False, include_outer=False,
+                      working_memory_mb=None):
         """Measure concentrated sharp diffraction contrast, one pattern at a time.
 
         Gaussian-filter each *complete* diffraction pattern D, then form
@@ -7946,9 +7374,11 @@ class HyperData:
         annulus : pair of float, default (18, 50)
             Inner and outer radii in Cartesian detector **pixels**, selecting
             ``inner <= radius < outer``. Inner must be nonnegative and outer
-            strictly greater. These bounds differ from ``virtual_image``.
-        center : pair of float or None
-            Explicit array pixel coordinates ``(ky, kx)`` override metadata.
+            strictly greater.
+        include_outer : bool, default False
+            Also include pixels exactly on the outer radius, as in ``virtual_image``.
+        center : pair of float, 'midpoint' or None
+            Explicit pixel coordinates ``(Ky, Kx)`` or ``'midpoint'`` override metadata.
             None uses ``center_beam_metadata['center_px']`` from alignment,
             then ``mean_fit_center_px``, then ``center_calibrated`` converted
             to pixels using its stored or current reciprocal calibration.
@@ -7971,7 +7401,10 @@ class HyperData:
             nonfinite; omit invalidates the entire pattern. Numerical overflow
             during calculation follows the same policy. No values are repaired.
         progress : bool, default False
-            Display one progress bar over scan positions.
+            Display one progress bar over selected scan positions.
+        working_memory_mb : float or None
+            Temporary workspace in MiB (default 256), excluding the source,
+            output score/validity arrays, and library caches.
 
         Returns
         -------
@@ -8003,109 +7436,13 @@ class HyperData:
         does not establish phase, crystalline volume fraction, or orientation
         confidence. Use additional evidence for those interpretations.
         """
-        if self.ndim not in (2, 3, 4):
-            raise ValueError('get_braggness requires 2D, 3D, or 4D diffraction data.')
-        if self.is_polar:
-            raise ValueError('get_braggness requires Cartesian detector pixels, not polar data.')
-        if self.dtype.kind not in 'iuf':
-            raise TypeError('get_braggness requires real numeric data; complex, boolean, and object inputs are unsupported.')
-        if not isinstance(nonfinite, str) or nonfinite not in ('raise', 'omit'):
-            raise ValueError("nonfinite must be 'raise' or 'omit'.")
-        if not isinstance(progress, (bool, np.bool_)):
-            raise TypeError('progress must be boolean.')
-        parameters = {}
-        for name, value in (('sigma', sigma), ('denominator_floor', denominator_floor)):
-            scalar = np.asarray(value)
-            if scalar.ndim != 0 or scalar.dtype.kind not in 'iuf':
-                raise ValueError(f'{name} must be a positive finite scalar.')
-            scalar = float(scalar)
-            if not np.isfinite(scalar) or scalar <= 0:
-                raise ValueError(f'{name} must be a positive finite scalar.')
-            parameters[name] = scalar
-        sigma, denominator_floor = parameters['sigma'], parameters['denominator_floor']
-        center_source = 'explicit'
-        if center is None:
-            center, stored_center_source = _rq_center(
-                self.pattern_shape, self.center_beam_metadata,
-                self.reciprocal_conv_factor,
-            )
-            center_source = (
-                'image_center' if stored_center_source == 'image midpoint'
-                else f'center_beam_metadata.{stored_center_source}'
-            )
-        pairs = {}
-        for name, value in (('annulus', annulus), ('center', center)):
-            pair = np.asarray(value)
-            if pair.shape != (2,) or pair.dtype.kind not in 'iuf':
-                raise ValueError(f'{name} must contain two finite real numbers.')
-            pair = pair.astype(np.float64)
-            if not np.isfinite(pair).all():
-                raise ValueError(f'{name} must contain two finite real numbers.')
-            pairs[name] = pair
-        inner, outer = pairs['annulus']
-        if not 0 <= inner < outer:
-            raise ValueError('annulus requires 0 <= inner < outer.')
-        if isinstance(top_pixels, (bool, np.bool_)) or not isinstance(top_pixels, Integral) or top_pixels <= 0:
-            raise ValueError('top_pixels must be a positive integer.')
-        top_pixels = int(top_pixels)
-        ky, kx = np.ogrid[:self.pattern_shape[0], :self.pattern_shape[1]]
-        radius = np.hypot(ky - pairs['center'][0], kx - pairs['center'][1])
-        annulus_mask = (radius >= inner) & (radius < outer)
-        pixel_count = int(np.count_nonzero(annulus_mask))
-        if top_pixels > pixel_count:
-            raise ValueError(f'top_pixels={top_pixels} exceeds the annulus pixel count ({pixel_count}).')
-        if scan_mask is not None:
-            scan_mask = np.asarray(scan_mask)
-            if scan_mask.dtype.kind != 'b' or scan_mask.shape != self.scan_shape:
-                raise ValueError(f'scan_mask must be boolean with shape {self.scan_shape}.')
-
-        score = np.full(self.scan_shape, np.nan, dtype=np.float32)
-        valid_mask = np.zeros(self.scan_shape, dtype=bool)
-        skipped = nonfinite_count = numerical_failures = 0
-        indices = np.ndindex(self.scan_shape)
-        if progress:
-            indices = tqdm(indices, total=prod(self.scan_shape), desc='Braggness')
-        for index in indices:
-            if scan_mask is not None and not scan_mask[index]:
-                skipped += 1
-                continue
-            pattern = self.array[index]
-            if not np.isfinite(pattern).all():
-                nonfinite_count += 1
-                if nonfinite == 'raise':
-                    raise ValueError(f'Nonfinite diffraction values at scan index {index}.')
-                continue
-            try:
-                value = _braggness_pattern(pattern, annulus_mask, sigma, top_pixels, denominator_floor)
-            except FloatingPointError as exc:
-                numerical_failures += 1
-                if nonfinite == 'raise':
-                    raise ValueError(f'Braggness calculation failed at scan index {index}: {exc}') from exc
-                continue
-            score[index] = value
-            valid_mask[index] = True
-
-        calculation_dtype = 'float32' if self.dtype.kind == 'f' and self.dtype.itemsize <= 4 else 'float64'
-        metadata = {
-            'definition': 'positive_gaussian_residual_top_pixels_over_annulus_intensity',
-            'input_shape': list(self.shape), 'scan_shape': list(self.scan_shape),
-            'pattern_shape': list(self.pattern_shape), 'coordinate_order': 'ky,kx',
-            'units': 'pixels', 'center': pairs['center'].tolist(),
-            'center_source': center_source,
-            'annulus': pairs['annulus'].tolist(), 'annulus_bounds': 'inner <= r < outer',
-            'sigma': sigma, 'gaussian_mode': 'reflect', 'gaussian_truncate': 4.0,
-            'top_pixels': top_pixels, 'annulus_pixel_count': pixel_count,
-            'denominator_floor': denominator_floor, 'nonfinite': nonfinite,
-            'input_dtype': str(self.dtype), 'calculation_dtype': calculation_dtype,
-            'accumulation_dtype': 'float64', 'output_dtype': 'float32',
-            'scan_mask_applied': scan_mask is not None,
-            'total_patterns': int(score.size), 'evaluated_patterns': int(np.count_nonzero(valid_mask)),
-            'skipped_patterns': skipped, 'nonfinite_patterns': nonfinite_count,
-            'numerical_failures': numerical_failures,
-        }
-        return BraggnessResult(
-            score, valid_mask, metadata, real_units=self.real_units,
-            real_conv_factor=self.real_conv_factor, real_origin=self.real_origin,
+        _require_pattern_axes(self.axis_names, 'get_braggness')
+        return _get_braggness(
+            self.array, self._coordinate_metadata(), BraggnessResult, annulus,
+            center=center, sigma=sigma, top_pixels=top_pixels,
+            denominator_floor=denominator_floor, scan_mask=scan_mask,
+            nonfinite=nonfinite, progress=progress, include_outer=include_outer,
+            working_memory_mb=working_memory_mb,
         )
 
     def get_peaks(self,
@@ -8125,7 +7462,8 @@ class HyperData:
                   reorder: bool = False,
                   real_mask=None,
                   center=None,
-                  return_details: bool = False):
+                  return_details: bool = False, *, return_scan=False,
+                  intensity_radius=None, coords_units='pixels', progress=True):
         """Detect peaks independently in every diffraction pattern.
 
         This dataset-level method applies :meth:`ReciprocalSpace.get_peaks`
@@ -8177,14 +7515,32 @@ class HyperData:
         return_details : bool, optional
             If True, return :class:`PeakDetectionResult` entries with
             correlation scores and measured/synthetic provenance.
+        return_scan : bool, optional
+            If True, return one :class:`PeakScanResult` with scan-shaped
+            ragged arrays, detector settings and diagnostics. Includes scores
+            and provenance; do not combine with ``return_details=True``.
+            The scan format describes Cartesian diffraction coordinates (Ky, Kx),
+            not cepstral (EWPC) coordinates.
+        intensity_radius : float or None
+            With ``return_scan=True``, integrate raw circular windows about
+            measured peaks using this radius in pixels. Repaired entries
+            have NaN scores and intensities.
+        coords_units : {'pixels', 'auto', 'calibrated'}
+            Output units for ``return_scan=True``. Pixel coordinates are
+            array indices; calibrated coordinates are Ky-up and Kx-right
+            about the detector midpoint. Detection parameters stay in pixels.
+        progress : bool
+            Show a single scan-wide progress bar.
 
         Returns
         -------
-        peaks : list
+        peaks : list or PeakScanResult
             For 4D data, a nested list shaped ``[Ry][Rx]``. For 3D data, a
             list shaped ``[N]``. Every entry is an integer array with shape
             ``(n_peaks, 2)`` containing ``(y, x)`` peak coordinates, or a
             :class:`PeakDetectionResult` when ``return_details=True``.
+            ``return_scan=True`` instead returns the same structured result
+            as :meth:`DiffractionSource.get_peaks` without a destination.
 
         Notes
         -----
@@ -8193,206 +7549,121 @@ class HyperData:
         """
         if self.ndim not in (3, 4):
             raise ValueError("HyperData.get_peaks requires a 3D or 4D dataset.")
+        _require_pattern_axes(self.axis_names, 'get_peaks')
         if self.is_polar:
             raise ValueError(
                 "get_peaks requires Cartesian diffraction patterns; "
                 "use to_cartesian() before peak detection."
             )
 
-        peak_kwargs = {
-            'radius': radius,
-            'min_distance': min_distance,
-            'trench_width': trench_width,
-            'kernel_amp': kernel_amp,
-            'trench_amp': trench_amp,
-            'threshold_abs': threshold_abs,
-            'threshold_rel': threshold_rel,
-            'r_range': r_range,
-            'n_fold': n_fold,
-            'sym_mode': sym_mode,
-            'sym_tolerance_px': sym_tolerance_px,
-            'center_tolerance_px': center_tolerance_px,
-            'orbit_min_fraction': orbit_min_fraction,
-            'reorder': reorder,
-            'center': center,
-            'return_details': return_details,
-        }
-
-        # The detector carries shared calibration and geometry; each call
-        # supplies its own pattern without constructing another wrapper.
-        detector = self._spawn_reciprocal(
-            np.empty(self.shape[-2:], dtype=self.array.dtype),
-        )
-
-        def empty_result():
-            coords = np.empty((0, 2), dtype=int)
-            if not return_details:
-                return coords
-            return PeakDetectionResult(
-                coords, np.empty(0, dtype=float),
-                np.empty(0, dtype=bool), np.empty(0, dtype=int),
-            )
-
-        if self.ndim == 4:
-            Ry, Rx = self.shape[:2]
-            if real_mask is None:
-                valid_positions = np.ones((Ry, Rx), dtype=bool)
-            else:
-                valid_positions = np.asarray(real_mask)
-                if valid_positions.shape != (Ry, Rx):
-                    raise ValueError(
-                        f"real_mask must have shape {(Ry, Rx)}, got "
-                        f"{valid_positions.shape}."
-                    )
-                if not np.issubdtype(valid_positions.dtype, np.bool_):
-                    raise TypeError("real_mask must be a boolean array.")
-
-            all_peaks = [[None for _ in range(Rx)] for _ in range(Ry)]
-            positions = np.ndindex(Ry, Rx)
-            for y, x in tqdm(
-                positions,
-                total=Ry * Rx,
-                desc='Detecting peaks',
-            ):
-                if not valid_positions[y, x]:
-                    all_peaks[y][x] = empty_result()
-                    continue
-
-                all_peaks[y][x] = detector.get_peaks(
-                    **peak_kwargs, _array=self.array[y, x],
-                )
-
-            return all_peaks
-
+        for name, value in (('return_scan', return_scan), ('return_details', return_details),
+                            ('progress', progress)):
+            if not isinstance(value, (bool, np.bool_)):
+                raise TypeError(f'{name} must be boolean.')
+        if return_scan and return_details:
+            raise ValueError('Choose return_scan for a collection or return_details for per-pattern entries.')
+        if return_scan and self.is_cepstral:
+            raise ValueError('return_scan=True requires Cartesian diffraction coordinates, not EWPC. '
+                             'Use return_details=True for individual cepstral peak detections.')
+        if self.dtype.kind not in 'biuf':
+            raise TypeError('get_peaks requires real-valued diffraction intensities.')
+        if not return_scan and (intensity_radius is not None or coords_units != 'pixels'):
+            raise ValueError('intensity_radius and coords_units require return_scan=True.')
+        if intensity_radius is not None:
+            intensity_radius = _finite_peak_scalar(intensity_radius, 'intensity_radius', positive=True)
+        shape = self.shape[:-2]
         if real_mask is not None:
-            raise ValueError("real_mask is only supported for 4D datasets.")
+            if self.ndim != 4:
+                raise ValueError("real_mask is only supported for 4D datasets.")
+            real_mask = np.asarray(real_mask)
+            if real_mask.shape != shape:
+                raise ValueError(f"real_mask must have shape {shape}, got {real_mask.shape}.")
+            if real_mask.dtype.kind != 'b':
+                raise TypeError("real_mask must be a boolean array.")
 
-        all_peaks = []
-        for index in tqdm(
-            range(self.shape[0]),
-            desc='Detecting peaks',
-        ):
-            all_peaks.append(detector.get_peaks(
-                **peak_kwargs, _array=self.array[index],
-            ))
-
-        return all_peaks
+        options = _validate_peak_options(
+            radius, min_distance, trench_width, kernel_amp, trench_amp,
+            threshold_abs, threshold_rel, r_range, n_fold, sym_mode,
+            sym_tolerance_px, center_tolerance_px, orbit_min_fraction,
+            reorder, return_details or return_scan,
+        )
+        detector = self._spawn_reciprocal(np.broadcast_to(np.zeros((), self.dtype), self.pattern_shape))
+        options = _peak_scan_options(detector, center, options)
+        if return_scan:
+            units, scale, mode = _resolve_unit_mode(
+                coords_units, self.reciprocal_units, self.reciprocal_conv_factor, label='coords_units',
+            )
+            geometry = dict(self._coordinate_metadata(), acquisition_metadata=self.acquisition_metadata,
+                            rq_calibration=self.rq_calibration)
+            metadata = _peak_scan_metadata(
+                self.shape, self.dtype, deepcopy(geometry), options, options['center'],
+                intensity_radius, mode, units, history=self.history(),
+            )
+            result = _new_peak_scan(metadata)
+        else:
+            entries = np.empty(shape, dtype=object)
+        for index in tqdm(np.ndindex(shape), total=int(np.prod(shape)),
+                          desc='Detecting peaks', disable=not progress):
+            processed = real_mask is None or bool(real_mask[index])
+            if processed:
+                detected = _detect_scan_peaks(detector, options, self.array[index], index)
+            else:
+                detected = np.empty((0, 2), dtype=int)
+                if return_details or return_scan:
+                    detected = PeakDetectionResult(
+                        detected, np.empty(0, dtype=float), np.empty(0, dtype=bool), np.empty(0, dtype=int),
+                    )
+            if return_scan:
+                entry = _peak_entry(detected, self.array[index], detector, scale, intensity_radius)
+                for field, values in entry.items():
+                    getattr(result, field)[index] = values
+                result.processed_mask[index] = processed
+            else:
+                entries[index] = detected
+        return result if return_scan else entries.tolist()
         
         
-    def get_centers(self, r, ref_coords, method='CoM', real_mask=None):
-        """
-        Compute Bragg spot centers for each diffraction pattern.
-    
-        Supports both 4D (Ny×Nx×C×D) and 3D (B×C×D) HyperData.
-    
+    def get_centers(self, r, ref_coords, method='CoM', real_mask=None, *, progress=True):
+        """Refine a shared or per-pattern set of Bragg peak coordinates.
+
         Parameters
         ----------
-        r : float
-            Radius (in pixels) of the local window used by the center-finding
-            algorithm in each diffaction pattern.
+        r : float or sequence of floats
+            Window radius in detector pixels, or one radius per peak.
         ref_coords : array-like or nested list
-            For 4D array input, shape ``(n_peaks, 2)`` supplies shared peaks.
-            For a 4D ragged list, ``ref_coords[i][j]`` holds the peaks at
-            scan position ``(i, j)``. For 3D array input, shape
-            ``(n_peaks, 2)`` supplies shared peaks; a 3D ragged list uses
-            ``ref_coords[i]`` for pattern ``i``.
-    
+            Absolute ``(Ky, Kx)`` pixels, as one ``(n_peaks, 2)`` table shared
+            across the scan or one table per scan position. Dense arrays
+            have shape ``(Ry, Rx, n_peaks, 2)`` or ``(N, n_peaks, 2)``.
+            Nested lists and scan-shaped object arrays such as
+            ``PeakScanResult.coords`` (in pixels) can have different counts.
         method : {'CoM', 'gaussian', 'elliptical_gaussian'}, optional
-            Local center-refinement method for each diffraction pattern.
-        real_mask : ndarray[bool] or None, optional
-            Only used for 4D datasets. Boolean mask of shape (Ny, Nx) defining
-            which real-space positions have centers computed. False positions
-            are skipped and filled with zeros, retaining the peak count for
-            array or ragged input. A 3D stack does not accept ``real_mask``.
-    
+            Local center-refinement method, applied to each diffraction pattern.
+        real_mask : ndarray of bool, optional
+            Only for 4D scans. False entries skip refinement and yield zeros
+            with the original peak count, not measured coordinates.
+        progress : bool, default True
+            Show a single scan progress bar.
+
         Returns
         -------
-        centers : ndarray or list
-            Fixed-peak input returns ``(Ny, Nx, n_peaks, 2)`` for 4D or
-            ``(B, n_peaks, 2)`` for 3D. Ragged input returns a matching
-            nested list of per-pattern coordinate arrays.
+        ndarray or list
+            A dense table per scan position, or a nested list of per-pattern
+            arrays for ragged inputs. Peak row order is preserved.
         """
-        assert 2 < self.ndim < 5, "HyperData must be 3D or 4D"
-    
-        # 4D case
-        if self.ndim == 4:
-            Ny, Nx, _, _ = self.shape
-    
-            if real_mask is not None:
-                real_mask = np.asarray(real_mask)
-                if real_mask.shape != (Ny, Nx):
-                    raise ValueError(
-                        f"real_mask must have shape (Ny, Nx) = {(Ny, Nx)}, "
-                        f"got {real_mask.shape}."
-                    )
-    
-            # ragged list-of-lists input
-            if isinstance(ref_coords, list):
-                centers = []
-                for i in tqdm(range(Ny), desc="Computing centers (4D)"):
-                    row = []
-                    for j in range(Nx):
-                        coords_ij = np.asarray(ref_coords[i][j])
-    
-                        # If masked out, skip computation and fill zeros
-                        if real_mask is not None and not real_mask[i, j]:
-                            if coords_ij.size == 0:
-                                c = coords_ij.reshape(0, 2)
-                            else:
-                                c = np.zeros_like(coords_ij, dtype=float)
-                            row.append(c)
-                            continue
-    
-                        c = _peak_centers_from_array(
-                            self.array[i, j], r, coords_ij, method=method
-                        )
-                        row.append(c)
-                    centers.append(row)
-                return centers
-    
-            # fixed array input
-            coords = np.asarray(ref_coords)
-            n_peaks = coords.shape[0]
-            all_centers = np.zeros((Ny, Nx, n_peaks, 2), dtype=float)
-    
-            for i in tqdm(range(Ny), desc="Computing centers (4D)"):
-                for j in range(Nx):
-                    # If masked out, leave zeros and skip
-                    if real_mask is not None and not real_mask[i, j]:
-                        continue
-                    all_centers[i, j] = _peak_centers_from_array(
-                        self.array[i, j], r, coords, method=method
-                    )
-            return all_centers
-    
-        # 3D case
-        else:
-            if real_mask is not None:
-                raise ValueError("real_mask is only supported for 4D datasets.")
-    
-            B, _, _ = self.shape
-    
-            # ragged list input
-            if isinstance(ref_coords, list):
-                centers = []
-                for i in tqdm(range(B), desc="Computing centers (3D)"):
-                    coords_i = np.asarray(ref_coords[i])
-                    c = _peak_centers_from_array(
-                        self.array[i], r, coords_i, method=method
-                    )
-                    centers.append(c)
-                return centers
-    
-            # fixed array input
-            coords = np.asarray(ref_coords)
-            n_peaks = coords.shape[0]
-            all_centers = np.zeros((B, n_peaks, 2), dtype=float)
-            for i in tqdm(range(B), desc="Computing centers (3D)"):
-                all_centers[i] = _peak_centers_from_array(
-                    self.array[i], r, coords, method=method
-                )
-            return all_centers
+        self._check_peak_axes('get_centers')
+        return _map_peak_tables(
+            self.array, ref_coords, 'ref_coords',
+            lambda pattern, coords: _peak_centers_from_array(pattern, r, coords, method=method),
+            refine=True, real_mask=real_mask, progress=progress, description='Computing centers',
+        )
 
+    def _check_peak_axes(self, operation):
+        """Keep scan images and polar strips out of circular peak windows."""
+        if self.ndim not in (3, 4):
+            raise ValueError(f'{operation} requires a 3D stack or 4D scan.')
+        _require_pattern_axes(self.axis_names, operation)
+        if self.is_polar:
+            raise ValueError(f'{operation} requires Cartesian coordinates; call to_cartesian() first.')
 
 
     def get_intensities(self,
@@ -8403,165 +7674,60 @@ class HyperData:
                         compute_resBg=False,
                         residual_frac=0.9,
                         real_mask=None,
-                        **resBg_kwargs):
-        """
-        Extract Bragg peak intensities from each diffraction pattern slice.
-    
-        Supports both 4D (Ny×Nx×C×D) and 3D (B×C×D) HyperData.
-    
+                        *, progress=True, **resBg_kwargs):
+        """Sum intensities inside circular windows, optionally refining peaks first.
+
         Parameters
         ----------
-        r : float, optional
-            Integration radius in pixels.
-        centers : array-like or list, optional
-            Fixed-peak arrays have shape ``(Ny, Nx, n_peaks, 2)`` for 4D or
-            ``(B, n_peaks, 2)`` for 3D. Ragged input holds a coordinate
-            array per pattern, nested by scan row for 4D. If None, centers
-            are refined from ``ref_coords`` within each
-            diffraction pattern before its intensities are integrated.
+        r : float or sequence of floats, default 6
+            Radius in pixels, or one radius per peak in each pattern.
+        centers : array-like or nested list, optional
+            Absolute pixel coordinates in ``(Ky, Kx)`` order. Use a shared
+            ``(n_peaks, 2)`` table, dense scan array, nested list or a
+            scan-shaped object array of individual tables.
         ref_coords : array-like or nested list, optional
-            Reference peak coordinates used when `centers is None`.
-            See `get_centers` for allowed formats.
+            If ``centers`` is omitted, refine these approximate coordinates
+            before integration, without allocating a second scan of centers.
         method : {'CoM', 'gaussian', 'elliptical_gaussian'}, optional
-            Center-finding method used if `centers` is None.
-        compute_resBg : bool, optional
-            If True, subtract the estimated residual background from each
-            integrated peak using its actual number of included pixels.
-        residual_frac : float, optional
-            Fraction of the estimated background to subtract per included pixel.
-        real_mask : ndarray[bool] or None, optional
-            Only used for 4D datasets. Boolean mask of shape (Ny, Nx) defining
-            which real-space positions have intensities computed. False
-            positions are skipped and filled with zeros, retaining the peak
-            count for array or ragged input. A 3D stack does not accept
-            ``real_mask``.
-        **resBg_kwargs :
-            Additional keyword arguments forwarded to `dp.get_intensities(...)`.
-    
+            Method for refining ``ref_coords``.
+        compute_resBg : bool, default False
+            Subtract residual background using the area of each clipped window.
+        residual_frac : float, default 0.9
+            Fraction of the estimated background per pixel to subtract.
+        real_mask : ndarray of bool, optional
+            Only for 4D scans. Skipped positions have zeros with the original
+            peak count.
+        progress : bool, default True
+            Show a single scan progress bar.
+        **resBg_kwargs
+            Options for ``ReciprocalSpace.get_residualBg`` such as ``r_spots``.
+
         Returns
         -------
-        all_ints : np.ndarray or list
-            Fixed-peak input returns ``(Ny, Nx, n_peaks)`` for 4D or
-            ``(B, n_peaks)`` for 3D. Ragged input returns a matching list of
-            per-pattern intensity arrays.
+        ndarray or list
+            One intensity per peak, preserving the scan and peak order, as
+            a dense array or matching nested list of per-pattern arrays.
         """
-        assert 2 < self.ndim < 5, "HyperData must be 3D or 4D"
-    
-        infer_centers = centers is None
-        if infer_centers and ref_coords is None:
+        self._check_peak_axes('get_intensities')
+        infer = centers is None
+        if infer and ref_coords is None:
             raise ValueError("ref_coords is required when centers is None.")
 
-        def compute_dp_int(dp_array, dp_centers=None, dp_refs=None):
-            if dp_centers is None:
-                dp_centers = _peak_centers_from_array(
-                    dp_array, r, dp_refs, method=method
-                )
+        def integrate(pattern, coords):
+            if infer:
+                coords = _peak_centers_from_array(pattern, r, coords, method=method)
             if compute_resBg:
-                dp = self._spawn_reciprocal(dp_array)
-                return dp.get_intensities(
-                    r=r,
-                    centers=dp_centers,
-                    compute_resBg=True,
-                    residual_frac=residual_frac,
-                    **resBg_kwargs,
+                return self._spawn_reciprocal(pattern).get_intensities(
+                    r=r, centers=coords, compute_resBg=True,
+                    residual_frac=residual_frac, **resBg_kwargs,
                 )
-            return _peak_intensities_from_array(dp_array, r, dp_centers)
-    
-        # --------------------------- 4D case ---------------------------- #
-        if self.ndim == 4:
-            Ny, Nx, _, _ = self.shape
-    
-            if real_mask is not None:
-                real_mask = np.asarray(real_mask)
-                if real_mask.shape != (Ny, Nx):
-                    raise ValueError(
-                        f"real_mask must have shape (Ny, Nx) = {(Ny, Nx)}, "
-                        f"got {real_mask.shape}."
-                    )
-    
-            # ragged (list-of-lists) branch
-            source = ref_coords if infer_centers else centers
-            if isinstance(source, list):
-                all_ints = []
-                for i in tqdm(range(Ny), desc="Row"):
-                    row_ints = []
-                    for j in range(Nx):
-                        dp_coords = np.asarray(source[i][j])
+            return _peak_intensities_from_array(pattern, r, coords)
 
-                        # If masked out, skip computation and fill zeros
-                        if real_mask is not None and not real_mask[i, j]:
-                            row_ints.append(np.zeros(len(dp_coords), dtype=float))
-                            continue
-
-                        if infer_centers:
-                            row_ints.append(compute_dp_int(
-                                self.array[i, j], dp_refs=dp_coords
-                            ))
-                        else:
-                            row_ints.append(compute_dp_int(
-                                self.array[i, j], dp_centers=dp_coords
-                            ))
-                    all_ints.append(row_ints)
-                return all_ints
-
-            # fixed-shape array branch
-            else:
-                source_arr = np.asarray(source)
-                n_peaks = source_arr.shape[-2]
-                all_ints = np.zeros((Ny, Nx, n_peaks), dtype=float)
-                for i in tqdm(range(Ny), desc="Calculating intensities"):
-                    for j in range(Nx):
-                        # If masked out, leave zeros and skip
-                        if real_mask is not None and not real_mask[i, j]:
-                            continue
-                        if infer_centers:
-                            all_ints[i, j, :] = compute_dp_int(
-                                self.array[i, j], dp_refs=source_arr
-                            )
-                        else:
-                            all_ints[i, j, :] = compute_dp_int(
-                                self.array[i, j], dp_centers=source_arr[i, j]
-                            )
-                return all_ints
-    
-        # --------------------------- 3D case ---------------------------- #
-        else:
-            if real_mask is not None:
-                raise ValueError("real_mask is only supported for 4D datasets.")
-    
-            B, _, _ = self.shape
-    
-            # ragged (list) branch
-            source = ref_coords if infer_centers else centers
-            if isinstance(source, list):
-                all_ints = []
-                for i in tqdm(range(B), desc="DP"):
-                    dp_coords = np.asarray(source[i])
-                    if infer_centers:
-                        all_ints.append(compute_dp_int(
-                            self.array[i], dp_refs=dp_coords
-                        ))
-                    else:
-                        all_ints.append(compute_dp_int(
-                            self.array[i], dp_centers=dp_coords
-                        ))
-                return all_ints
-    
-            # fixed-shape array branch
-            else:
-                source_arr = np.asarray(source)
-                n_peaks = source_arr.shape[-2]
-                all_ints = np.zeros((B, n_peaks), dtype=float)
-                for i in tqdm(range(B), desc="Calculating intensities"):
-                    if infer_centers:
-                        all_ints[i, :] = compute_dp_int(
-                            self.array[i], dp_refs=source_arr
-                        )
-                    else:
-                        all_ints[i, :] = compute_dp_int(
-                            self.array[i], dp_centers=source_arr[i]
-                        )
-                return all_ints
+        return _map_peak_tables(
+            self.array, ref_coords if infer else centers,
+            'ref_coords' if infer else 'centers', integrate, refine=False,
+            real_mask=real_mask, progress=progress, description='Integrating peaks',
+        )
 
     
     def get_residualBg(self, r=6, centers=None, ref_coords=None,
@@ -8578,8 +7744,7 @@ class HyperData:
         with shape ``(N,)`` or ``(Ry, Rx)`` respectively.
         Additional keyword arguments go to ``ReciprocalSpace.get_residualBg``.
         """
-        if self.ndim not in (3, 4):
-            raise ValueError("get_residualBg requires a 3D stack or 4D scan.")
+        self._check_peak_axes('get_residualBg')
         if centers is None:
             if ref_coords is None:
                 raise ValueError("Provide centers or ref_coords for background estimation.")
@@ -8591,36 +7756,21 @@ class HyperData:
                 "bg_method must be 'rings', 'rings_mean', or 'grimms_ring'."
             )
         scan_shape = self.shape[:-2]
-        try:
-            center_array = np.asarray(centers, dtype=float)
-        except (TypeError, ValueError):
-            center_array = None
-        shared_centers = (
-            center_array if center_array is not None
-            and center_array.ndim == 2 and center_array.shape[-1] == 2
-            else None
-        )
-        if shared_centers is None and center_array is not None:
-            if center_array.shape[:len(scan_shape)] != scan_shape:
-                raise ValueError(
-                    f"centers must follow scan shape {scan_shape}."
-                )
+        center_array, layout = _peak_layout(centers, 'centers', scan_shape)
 
         backgrounds = np.empty(scan_shape, dtype=object if bg_method == 'rings' else float)
         for index in tqdm(
             np.ndindex(*scan_shape), total=int(np.prod(scan_shape)),
             desc='Computing residual backgrounds',
         ):
-            local_centers = shared_centers if shared_centers is not None else centers
-            if shared_centers is None:
-                for axis_index in index:
-                    local_centers = local_centers[axis_index]
-            local_centers = np.asarray(local_centers, dtype=float)
+            local_centers = np.asarray(center_array[index] if layout else center_array, dtype=float)
+            if not local_centers.size:
+                local_centers = np.empty((0, 2))
             if local_centers.ndim != 2 or local_centers.shape[1] != 2:
                 raise ValueError(
                     f"centers at scan index {index} must have shape (n_peaks, 2)."
                 )
-            value = self.get_dp(*index, selection_units='pixels').get_residualBg(
+            value = self._spawn_reciprocal(self.array[index]).get_residualBg(
                 centers=local_centers, **resBg_kwargs,
             )
             backgrounds[index] = np.asarray(value, dtype=float) if bg_method == 'rings' else float(value)
@@ -8648,7 +7798,8 @@ class HyperData:
                     outlier_method='auto_mixture',
                     outlier_bic_delta=0.0, *, output_frame='reciprocal',
                     match_radius=None, initial_rotation=None, initial_transform=None,
-                    initial_translation=None, ambiguity_ratio=None):
+                    initial_translation=None, ambiguity_ratio=None,
+                    matching_iterations=5, progress=True, uncertainty=None):
         """
         Calculate strain and rotation maps from Bragg peak centers.
 
@@ -8660,7 +7811,7 @@ class HyperData:
         assignment before fitting. Unrelated peaks may remain unmatched;
         centroids of unequal peak sets are not assumed to be comparable.
 
-        Peak coordinates and diagnostic fitted matrices use ``(ky, kx)``
+        Peak coordinates and diagnostic fitted matrices use ``(Ky, Kx)``
         order. For default reciprocal output at ``ang=0``, the stretch matrix
         ``U`` gives ``eyy = 1 - U[0, 0]`` and ``exx = 1 - U[1, 1]``.
         Map indices retain the input scan order ``(Ry, Rx)``. The named
@@ -8690,14 +7841,21 @@ class HyperData:
         Parameters
         ----------
         centers : ndarray or nested list, optional
-            Measured peak centers. Common fixed-size shape is
-            ``(Ry, Rx, n_peaks, 2)``, with each coordinate in ``(ky, kx)``
-            order. Nested lists may be used when each
-            diffraction pattern has a different number of peaks.
+            Measured peak centers in ``(Ky, Kx)`` order. Use
+            ``(Ry, Rx, n_peaks, 2)`` for scans or ``(N, n_peaks, 2)``
+            for stacks. A nested list or scan-shaped object array, e.g.
+            ``PeakScanResult.coords``, may hold different peak counts.
         ref_centers : ndarray or nested list, optional
-            Reference peak centers. Supported forms are a global
-            ``(n_ref_peaks, 2)`` array or a local reference with the same scan
-            layout as ``centers``.
+            Global ``(n_ref_peaks, 2)`` coordinates or local references
+            matching the scan layout of ``centers``. If omitted, only dense
+            centers with corresponding peak rows can be averaged. The
+            reference is the mean of the brightest 5% of scan positions by
+            integrated annular intensity, intersected with ``real_mask``.
+            Brightness is a heuristic, not evidence of zero strain.
+        r_inner, r_outer : float, optional
+            Pixel radii of the reference-selection annulus (inner edge included,
+            outer edge excluded). Supply both or neither. Defaults to 60% and
+            80% of the mean detector half-width, respectively.
         ang : float, optional
             In-plane angle in degrees used to rotate the reporting basis of
             the fitted strain tensor, not the scan image. At the default 0,
@@ -8711,8 +7869,9 @@ class HyperData:
             with real-frame output raises an error to prevent two corrections.
         output_frame : {'reciprocal', 'real'}, keyword-only, optional
             Reporting directions for the strain tensor. The default
-            ``'reciprocal'`` retains the existing detector-basis calculation
-            and ignores stored R/Q calibration. ``'real'`` requires
+            ``'reciprocal'`` reports in detector directions and ignores
+            stored R/Q calibration. Both outputs account for the opposite
+            vertical signs of pixel and calibrated peaks. ``'real'`` requires
             ``self.rq_calibration`` and automatically uses its rotation and
             optional reflection. R/Q directions are Cartesian (x right,
             y up); pixel peaks (y down) and calibrated peaks (ky up) are
@@ -8751,14 +7910,36 @@ class HyperData:
         ewpc : bool, optional
             If True, invert the fitted reciprocal-space transform before
             extracting strain.
-        match_peaks : {'auto', 'ordered', 'nearest', 'hungarian'}, optional
-            ``'auto'`` (the default) and ``'nearest'`` use one-to-one spatial
+        match_peaks : {'auto', 'iterative', 'ordered', 'nearest', 'hungarian'}, optional
+            ``'auto'`` (default) and ``'nearest'`` use one-to-one spatial
             neighborhood-gated assignment regardless of count or input order.
-            Initial guesses can align candidate coordinates before matching.
-            'hungarian' is unrestricted unless match_radius is supplied.
+            ``'iterative'`` repeats assignment after each fitted transform.
+            ``'hungarian'`` is unrestricted unless match_radius is supplied.
             Use ``'ordered'`` only when corresponding peaks are already at
-            matching indices in both inputs, including after intensity
-            filtering.
+            matching indices in both inputs, including after intensity filtering.
+        matching_iterations : int, default 5
+            Maximum fits for ``'iterative'`` including the first. Stops on
+            stable pairs, a cycle, or failure. Retains the solution with the
+            largest sum of positive ``1 - (residual / match_radius)**2``
+            over retained pairs, then the most inliers and lowest RMSE.
+            This local refinement does not resolve unknown crystal symmetries.
+        match_radius : float or None
+            Maximum distance from predicted to measured peaks in the supplied
+            peak units. Default: 45% of the median nearest-neighbor spacing of
+            the predicted reference (fixed on the first pass for iterative fits).
+        initial_rotation : float or scan-shaped array, optional
+            Cartesian counterclockwise degrees for the first assignment. The
+            final fit includes the full rotation, not just its correction.
+        initial_transform : (2, 2) or scan-shaped array of matrices, optional
+            Initial reference-to-measured matrix in (Ky, Kx) order instead of
+            initial_rotation. Applied about the resolved center.
+        initial_translation : (2,) or scan-shaped array of pairs, optional
+            Initial (Ky, Kx) shift, in peak units. Requires fit_translation.
+        ambiguity_ratio : float in (0, 1), optional
+            Reject pairs whose distance relative to the nearest alternative
+            exceeds this ratio. None disables ambiguity filtering.
+        progress : bool, default True
+            Show a scan progress bar.
         fit_translation : bool, optional
             If True, fit and remove an additional translation term after
             subtracting ``center`` so detector shifts are not interpreted as
@@ -8768,22 +7949,32 @@ class HyperData:
             With ``fit_translation=True``, at least three non-collinear pairs
             are required even if this value is smaller.
         return_transform : bool, optional
-            If True, attach detailed transform and peak-rejection diagnostics
-            to the result. For existing tuple-style code, these remain the
-            fifth item when unpacking or indexing the result.
-        center : array-like of shape (2,) or None, optional
-            Reciprocal-space origin ``(ky, kx)`` about which peak displacements
-            are measured before fitting strain. If None, this defaults to
-            current ``center_beam_metadata['center_px']`` when available,
-            falling back to mean-fit or calibrated-center metadata.
-            If that metadata is unavailable, it falls back to the finite mean
-            coordinate of ``ref_centers`` when a reference is supplied, or to
-            the finite absolute mean coordinate of all peaks in ``centers``
-            when ``ref_centers`` is None.
+            If True, attach transforms, row indices, per-peak coordinates,
+            residuals, and iteration histories for ``result.plot_matches``.
+            These snapshots use additional memory. The diagnostics dictionary
+            remains the fifth item when unpacking or indexing the result.
+        uncertainty : None or 'jackknife', optional
+            Leave one contributing pair out at a time and refit the remaining
+            pairs with the same weights, translation policy and reporting
+            frame. The selected matches and outlier decisions stay fixed.
+            Requires at least three contributing pairs (four for translation)
+            and a valid fit for every omission. Estimates are conditional
+            sensitivity indicators, not full experimental error bars. Adds
+            one solve per contributing pair and extra result maps. With
+            ``return_transform=True``, ``matching_information`` also stores
+            ``leave_one_out_changes`` in inlier row order with columns
+            (exx, eyy, exy, erot), as omitted fit minus full fit.
+        center : (Ky, Kx), 'midpoint', 'centroid' or None, optional
+            Peak-coordinate origin. None uses current beam metadata and then
+            the detector midpoint (zero in calibrated units). A cepstral
+            dataset uses its stored zero-frequency pixel. ``'midpoint'``
+            ignores stored centers. ``'centroid'`` explicitly selects the
+            legacy mean of finite reference peaks, or measured peaks when
+            no reference is supplied; incomplete peak sets can bias it.
         peak_units : {'pixels', 'calibrated'}, optional
             Units of supplied ``centers``, ``ref_centers``, and explicit
-            ``center``. Pixel ``(ky, kx)`` coordinates are the default.
-            Calibrated reciprocal ``(ky, kx)`` coordinates use positive ky
+            ``center``. Pixel ``(Ky, Kx)`` coordinates are the default.
+            Calibrated reciprocal ``(Ky, Kx)`` coordinates use positive Ky
             upward and require stored reciprocal calibration. If the beam
             center comes from pixel metadata, it is converted automatically.
             Automatic center finding is pixel-only.
@@ -8791,6 +7982,9 @@ class HyperData:
             Reject peak configurations whose weighted reference design matrix
             exceeds this condition number. Such patterns remain NaN in the
             strain maps rather than producing unstable strain estimates.
+            A fitted reflection is also invalid (``reflected_transform``).
+            Align the handedness of reference and measured peaks first. A
+            mirrored R/Q calibration is a valid change of reporting basis.
         reject_peak_outliers : bool, optional
             If True, reject matched measured peaks that are poorly explained
             by the fitted strain transform. Rejection is performed after an
@@ -8855,6 +8049,19 @@ class HyperData:
         ...     centers=measured, ref_centers=reference, output_frame='real',
         ... )  # Requires data.set_rq_calibration(...) first.
         """
+        _require_pattern_axes(self.axis_names, 'get_strains')
+        if uncertainty is not None and (not isinstance(uncertainty, str) or uncertainty != 'jackknife'):
+            raise ValueError("uncertainty must be None or 'jackknife'.")
+        if self.is_polar:
+            raise ValueError('get_strains requires Cartesian peak coordinates, not a polar dataset.')
+        if not isinstance(progress, (bool, np.bool_)):
+            raise TypeError('progress must be boolean.')
+        if (isinstance(matching_iterations, bool) or not isinstance(matching_iterations, Integral)
+                or matching_iterations < 1):
+            raise ValueError('matching_iterations must be a positive integer.')
+        if isinstance(min_peak_pairs, bool) or not isinstance(min_peak_pairs, Integral) or min_peak_pairs < 2:
+            raise ValueError('min_peak_pairs must be an integer of at least 2.')
+        min_peak_pairs = max(int(min_peak_pairs), 3 if fit_translation else 2)
         if not isinstance(output_frame, str):
             raise ValueError("output_frame must be 'reciprocal' or 'real'.")
         output_frame = output_frame.strip().lower()
@@ -8883,260 +8090,11 @@ class HyperData:
                     "calibration before calculating real-frame strain."
                 )
 
-        def _is_sequence_of_sequences(value):
-            return (
-                isinstance(value, list)
-                and len(value) > 0
-                and isinstance(value[0], list)
-            )
-
-        def _reference_for_center_finding(ref_centers):
-            if _is_sequence_of_sequences(ref_centers):
-                return ref_centers
-
-            ref_array = np.asarray(ref_centers, dtype=float)
-            if ref_array.ndim == 4 and ref_array.shape[-1] == 2:
-                return [
-                    [ref_array[i, j] for j in range(ref_array.shape[1])]
-                    for i in range(ref_array.shape[0])
-                ]
-            return ref_centers
-
-        def _infer_scan_shape(peak_data):
-            if _is_sequence_of_sequences(peak_data):
-                return len(peak_data), len(peak_data[0]), False
-            if isinstance(peak_data, list):
-                return len(peak_data), 1, True
-
-            peak_array = np.asarray(peak_data, dtype=float)
-            if peak_array.ndim == 4 and peak_array.shape[-1] == 2:
-                return peak_array.shape[0], peak_array.shape[1], False
-            if peak_array.ndim == 3 and peak_array.shape[-1] == 2:
-                return peak_array.shape[0], 1, True
-            raise ValueError(
-                "centers must have shape (Ry, Rx, n_peaks, 2), "
-                "shape (B, n_peaks, 2), or an equivalent nested list."
-            )
-
-        def _local_peaks(peak_data, i, j, squeezed_scan=False):
-            if _is_sequence_of_sequences(peak_data):
-                return np.asarray(peak_data[i][j], dtype=float)
-            if isinstance(peak_data, list):
-                return np.asarray(peak_data[i], dtype=float)
-
-            peak_array = np.asarray(peak_data, dtype=float)
-            if peak_array.ndim == 2:
-                return peak_array
-            if peak_array.ndim == 4:
-                return peak_array[i, j]
-            if peak_array.ndim == 3 and squeezed_scan:
-                return peak_array[i]
-            raise ValueError("Unsupported peak-center layout.")
-
-        def _local_weights(weights, i, j, squeezed_scan=False):
-            if weights is None:
-                return None
-            if _is_sequence_of_sequences(weights):
-                return np.asarray(weights[i][j], dtype=float)
-            if isinstance(weights, list):
-                return np.asarray(weights[i], dtype=float)
-
-            weight_array = np.asarray(weights, dtype=float)
-            if weight_array.ndim == 1:
-                return weight_array
-            if weight_array.ndim == 3:
-                return weight_array[i, j]
-            if weight_array.ndim == 2 and squeezed_scan:
-                return weight_array[i]
-            raise ValueError(
-                "intensity_array must have the same scan layout as centers "
-                "and one weight per measured peak."
-            )
-
-        def _clean_peak_set(peaks):
-            peaks = np.asarray(peaks, dtype=float)
-            if peaks.size == 0:
-                return peaks.reshape(0, 2), np.array([], dtype=int)
-            peaks = peaks.reshape(-1, 2)
-            valid = np.isfinite(peaks).all(axis=1)
-            return peaks[valid], np.flatnonzero(valid)
-
-        def _mean_peak_coordinate(peak_data, mask=None):
-            coord_sets = []
-            mask_array = None if mask is None else np.asarray(mask)
-
-            if _is_sequence_of_sequences(peak_data):
-                for i, row in enumerate(peak_data):
-                    for j, peaks in enumerate(row):
-                        if (
-                            mask_array is not None
-                            and mask_array.shape == (len(peak_data), len(row))
-                            and not mask_array[i, j]
-                        ):
-                            continue
-                        clean_peaks, _ = _clean_peak_set(peaks)
-                        if clean_peaks.size:
-                            coord_sets.append(clean_peaks)
-            elif isinstance(peak_data, list):
-                for i, peaks in enumerate(peak_data):
-                    if (
-                        mask_array is not None
-                        and mask_array.shape == (len(peak_data),)
-                        and not mask_array[i]
-                    ):
-                        continue
-                    clean_peaks, _ = _clean_peak_set(peaks)
-                    if clean_peaks.size:
-                        coord_sets.append(clean_peaks)
-            else:
-                peak_array = np.asarray(peak_data, dtype=float)
-                if peak_array.size == 0:
-                    raise ValueError("Cannot infer center from an empty peak set.")
-                if peak_array.shape[-1] != 2:
-                    raise ValueError("Peak coordinates must end with a length-2 axis.")
-                if (
-                    mask_array is not None
-                    and peak_array.ndim > mask_array.ndim
-                    and peak_array.shape[:mask_array.ndim] == mask_array.shape
-                ):
-                    peak_array = peak_array[mask_array]
-                clean_peaks, _ = _clean_peak_set(peak_array)
-                if clean_peaks.size:
-                    coord_sets.append(clean_peaks)
-
-            if not coord_sets:
-                raise ValueError("Cannot infer center from non-finite or empty peaks.")
-
-            return np.mean(np.vstack(coord_sets), axis=0)
-
         def _validate_strain_center(center_value):
             center_array = np.asarray(center_value, dtype=float)
             if center_array.shape != (2,) or not np.isfinite(center_array).all():
                 raise ValueError("center must be a finite coordinate pair (ky, kx).")
             return center_array
-
-        def _metadata_strain_center():
-            metadata = self.center_beam_metadata
-            if not isinstance(metadata, dict) or not any(metadata.get(key) is not None for key in ('center_px', 'mean_fit_center_px', 'center_calibrated')):
-                return None
-            try:
-                center_px, _ = _beam_center_pixels(self.k_shape, metadata, self.reciprocal_conv_factor)
-                if peak_units == 'calibrated':
-                    return np.asarray(_center_to_calibrated(
-                        center_px, self.k_shape, self.reciprocal_conv_factor,
-                    ))
-                return center_px
-            except ValueError as exc:
-                raise ValueError(
-                    'center_beam_metadata must contain a valid current beam center.'
-                ) from exc
-
-        def _weights_for_valid_measured(weights, meas_valid_idx, raw_count):
-            if weights is None:
-                return None
-
-            weights = np.asarray(weights, dtype=float)
-            if weights.ndim != 1:
-                raise ValueError("Each intensity_array peak vector must be 1D.")
-            if weights.shape[0] == raw_count:
-                return weights[meas_valid_idx]
-            if weights.shape[0] == meas_valid_idx.shape[0]:
-                return weights
-            raise ValueError(
-                "intensity_array has a peak count that does not match "
-                "the measured peaks in centers."
-            )
-
-        def _intensity_keep_mask(weights):
-            finite_weights = np.isfinite(weights)
-            if not np.any(finite_weights):
-                return finite_weights
-
-            finite_values = weights[finite_weights]
-            if intensity_clip == 'both':
-                tail_percentile = intensity_percentile / 2.0
-                lower = np.percentile(finite_values, tail_percentile)
-                upper = np.percentile(finite_values, 100.0 - tail_percentile)
-                return finite_weights & (weights >= lower) & (weights <= upper)
-            if intensity_clip == 'lower':
-                lower = np.percentile(finite_values, intensity_percentile)
-                return finite_weights & (weights >= lower)
-            if intensity_clip == 'upper':
-                upper = np.percentile(finite_values, 100.0 - intensity_percentile)
-                return finite_weights & (weights <= upper)
-
-            raise ValueError("intensity_clip must be 'both', 'lower', or 'upper'.")
-
-        def _match_peak_sets(reference, measured, weights=None, rotation=None,
-                             transform=None, translation=None):
-            raw_measured_count = np.asarray(measured).reshape(-1, 2).shape[0]
-            reference, ref_valid_idx = _clean_peak_set(reference)
-            measured, meas_valid_idx = _clean_peak_set(measured)
-            measured_weights = _weights_for_valid_measured(
-                weights, meas_valid_idx, raw_measured_count,
-            )
-            available_ref_idx = ref_valid_idx.copy()
-            available_meas_idx = meas_valid_idx.copy()
-            intensity_filtered_idx = np.array([], dtype=int)
-
-            if intensity_percentile is not None:
-                if measured_weights is None:
-                    raise ValueError(
-                        "intensity_percentile requires intensity_array values "
-                        "that match the measured peaks in centers."
-                    )
-                keep = _intensity_keep_mask(measured_weights)
-                if not np.any(keep):
-                    return None, None, None, None, None, {'status': 'intensity_filtered'}
-
-                measured = measured[keep]
-                intensity_filtered_idx = meas_valid_idx[~keep]
-                meas_valid_idx = meas_valid_idx[keep]
-                measured_weights = measured_weights[keep]
-
-            if match_peaks.lower() == 'ordered':
-                # Ordered correspondence refers to original row identities,
-                # not compressed row numbers after NaN/intensity filtering.
-                common = np.intersect1d(ref_valid_idx, meas_valid_idx)
-                ref_selection = np.searchsorted(ref_valid_idx, common)
-                meas_selection = np.searchsorted(meas_valid_idx, common)
-                reference, measured = reference[ref_selection], measured[meas_selection]
-                ref_valid_idx = ref_valid_idx[ref_selection]
-                meas_valid_idx = meas_valid_idx[meas_selection]
-                if measured_weights is not None:
-                    measured_weights = measured_weights[meas_selection]
-
-            if reference.shape[0] < min_peak_pairs or measured.shape[0] < min_peak_pairs:
-                return None, None, None, None, None, {'status': 'insufficient_peaks'}
-
-            ref_idx, meas_idx, information = _match_peak_candidates(
-                reference, measured, center, mode=match_peaks.lower(),
-                radius=match_radius, rotation=rotation, transform=transform,
-                translation=translation, fit_translation=fit_translation,
-                peak_units=peak_units, ambiguity_ratio=ambiguity_ratio,
-            )
-            for key in ('matched_reference_indices', 'unmatched_reference_indices'):
-                information[key] = ref_valid_idx[information[key]]
-            for key in ('matched_measured_indices', 'unmatched_measured_indices'):
-                information[key] = meas_valid_idx[information[key]]
-            information['unmatched_reference_indices'] = np.setdiff1d(available_ref_idx, information['matched_reference_indices'])
-            information['unmatched_measured_indices'] = np.setdiff1d(available_meas_idx, information['matched_measured_indices'])
-            information['intensity_filtered_indices'] = intensity_filtered_idx
-            information['invalid_measured_indices'] = np.setdiff1d(np.arange(raw_measured_count), available_meas_idx)
-
-            matched_weights = None
-            if measured_weights is not None:
-                matched_weights = measured_weights[meas_idx]
-
-            return (
-                reference[ref_idx],
-                measured[meas_idx],
-                matched_weights,
-                ref_valid_idx[ref_idx],
-                meas_valid_idx[meas_idx],
-                information,
-            )
-
 
         ref_centers_was_none = ref_centers is None
         if ref_centers is None and centers is None:
@@ -9258,8 +8216,10 @@ class HyperData:
             outlier_max_iterations=outlier_max_iterations, outlier_space=outlier_space,
             outlier_method=outlier_method, outlier_bic_delta=outlier_bic_delta,
         )
-        if not isinstance(match_peaks, str) or match_peaks.lower() not in ('auto', 'nearest', 'hungarian', 'ordered'):
-            raise ValueError("match_peaks must be 'auto', 'nearest', 'hungarian', or 'ordered'.")
+        modes = ('auto', 'iterative', 'nearest', 'hungarian', 'ordered')
+        if not isinstance(match_peaks, str) or match_peaks.lower() not in modes:
+            raise ValueError(f'match_peaks must be one of {modes}.')
+        match_peaks = match_peaks.lower()
         match_radius, ambiguity_ratio = _validate_matching_parameters(match_radius, ambiguity_ratio)
         if initial_rotation is not None and initial_transform is not None:
             raise ValueError('Specify initial_rotation or initial_transform, not both.')
@@ -9268,13 +8228,19 @@ class HyperData:
 
         if centers is None:
             centers = self.get_centers(
-                r=r_CoM,
-                ref_coords=_reference_for_center_finding(ref_centers),
-                method='CoM',
-                real_mask=real_mask,
+                r=r_CoM, ref_coords=ref_centers, method='CoM',
+                real_mask=real_mask, progress=progress,
             )
-
-        ydim, xdim, squeezed_scan = _infer_scan_shape(centers)
+        centers, output_shape = _peak_layout(centers, 'centers', allow_shared=False)
+        squeezed_scan = len(output_shape) == 1
+        ydim, xdim = (output_shape[0], 1) if squeezed_scan else output_shape
+        reference_shape = weight_shape = ()
+        if ref_centers is not None:
+            ref_centers, reference_shape = _peak_layout(ref_centers, 'ref_centers', output_shape)
+            if not reference_shape:
+                ref_centers = np.asarray(ref_centers, dtype=float)
+        if intensity_array is not None:
+            intensity_array, weight_shape = _peak_layout(intensity_array, 'intensity_array', output_shape)
         if real_mask is not None:
             if self.ndim != 4 or squeezed_scan:
                 raise ValueError(
@@ -9286,45 +8252,57 @@ class HyperData:
                     f"real_mask must have shape (Ry, Rx) = {(ydim, xdim)}, "
                     f"got {real_mask.shape}."
                 )
+            if real_mask.dtype.kind != 'b':
+                raise TypeError('real_mask must be Boolean.')
 
-        if center is None:
-            center = _metadata_strain_center()
-            if center is not None:
-                _, center_key = _beam_center_pixels(self.k_shape, self.center_beam_metadata, self.reciprocal_conv_factor)
-                center_source = f'center_beam_metadata.{center_key}'
-            else:
-                center_source = 'centers' if ref_centers_was_none else 'ref_centers'
-                center_data = centers if ref_centers_was_none else ref_centers
-                center = _mean_peak_coordinate(center_data, mask=real_mask)
+        if isinstance(center, str) and center == 'centroid':
+            center_source = 'centers' if ref_centers_was_none else 'ref_centers'
+            center_data = centers if ref_centers_was_none else ref_centers
+            center = _mean_peak_coordinate(
+                center_data, output_shape if ref_centers_was_none else reference_shape, real_mask,
+            )
+        elif center is None and self.is_cepstral:
+            center = self.cepstral_metadata['center_px']
+            center_source = 'cepstral_metadata.center_px'
+        elif center is None or isinstance(center, str):
+            center, key = _beam_center_pixels(
+                self.pattern_shape, self.center_beam_metadata, self.reciprocal_conv_factor, center=center,
+            )
+            center_source = key if key == 'image midpoint' else f'center_beam_metadata.{key}'
+            if peak_units == 'calibrated':
+                center = _center_to_calibrated(center, self.pattern_shape, self.reciprocal_conv_factor)
         else:
             center_source = 'user'
         center = _validate_strain_center(center)
 
         if ref_centers is None:
-            if isinstance(centers, list):
-                raise ValueError(
-                    "ref_centers cannot be inferred from ragged centers. "
-                    "Provide a global or local reference peak set."
-                )
-            if r_inner is None or r_outer is None:
-                r = (self.shape[-2] + self.shape[-1]) / 4
-                reduced_data = self.apply_mask(r_inner=0.6 * r, r_outer=0.8 * r)
-            else:
-                reduced_data = self.apply_mask(r_inner, r_outer)
-            mean, flat_mask = mask_and_average(reduced_data.array, return_mask=True, 
-                                               function='sum_2d', threshold='upper', 
-                                               percentile=5, show_mask=False)
-            reference_mask = flat_mask
+            if centers.dtype == object:
+                raise ValueError("ref_centers cannot be inferred from ragged centers. "
+                                 "Provide a global or local reference peak set.")
+            if output_shape != self.scan_shape or self.is_cepstral:
+                raise ValueError("Reference inference requires centers matching the Cartesian scan shape.")
+            if (r_inner is None) != (r_outer is None):
+                raise ValueError('Supply both r_inner and r_outer, or neither.')
+            if r_inner is None:
+                r = sum(self.pattern_shape) / 4
+                r_inner, r_outer = 0.6 * r, 0.8 * r
+            beam, _ = _beam_center_pixels(self.pattern_shape, self.center_beam_metadata,
+                                          self.reciprocal_conv_factor)
+            annulus = _cartesian_annulus(self.pattern_shape, beam, (r_inner, r_outer))
+            if not annulus.any():
+                raise ValueError('The reference annulus contains no detector pixels.')
+            # Only a scan-sized score map is needed, not a masked 4D copy.
+            intensity = np.sum(self.array, axis=(-2, -1), where=annulus, dtype=np.float64)
+            reference_mask = intensity >= np.percentile(intensity, 95)
             if real_mask is not None:
-                reference_mask = reference_mask & real_mask
+                reference_mask &= real_mask
             if not np.any(reference_mask):
                 raise ValueError(
                     "No real-space positions remain for reference-center "
                     "inference after applying real_mask."
                 )
-            ref_centers = np.mean(centers[reference_mask], axis=0)
-
-        output_shape = (ydim,) if squeezed_scan else (ydim, xdim)
+            ref_centers = np.mean(centers, where=reference_mask[..., None, None],
+                                  axis=tuple(range(len(output_shape))), dtype=float)
 
         def _prepare_hint(value, trailing_shape, name):
             if value is None:
@@ -9356,6 +8334,10 @@ class HyperData:
                 [np.cos(ang_rad), np.sin(ang_rad)],
                 [-np.sin(ang_rad), np.cos(ang_rad)],
             ])
+            if peak_units == 'calibrated':
+                # The detector formulas below operate on (down, right).
+                # Convert upward Ky before any manual change of basis.
+                output_basis[:, 0] *= -1
 
         exx = np.full(output_shape, np.nan)
         eyy = np.full(output_shape, np.nan)
@@ -9363,9 +8345,19 @@ class HyperData:
         erot = np.full(output_shape, np.nan)
         fit_rmse = np.full(output_shape, np.nan)
         relative_fit_rmse = np.full(output_shape, np.nan)
-        transforms = np.full(output_shape + (2, 2), np.nan)
-        translations = np.full(output_shape + (2,), np.nan)
+        transforms = np.full(output_shape + (2, 2), np.nan) if return_transform else None
+        translations = np.full(output_shape + (2,), np.nan) if return_transform else None
+        matching_steps = np.zeros(output_shape, dtype=int)
         match_counts = np.zeros(output_shape, dtype=int)
+        reference_counts = np.zeros(output_shape, dtype=int)
+        matched_fraction = np.full(output_shape, np.nan)
+        angular_coverage = np.full(output_shape, np.nan)
+        directional_balance = np.full(output_shape, np.nan)
+        uncertainty_maps = {}
+        if uncertainty == 'jackknife':
+            uncertainty_maps = {key: np.full(output_shape, np.nan)
+                                for key in ('exx_se', 'eyy_se', 'exy_se', 'erot_se', 'max_strain_change')}
+            uncertainty_maps['uncertainty_status'] = np.full(output_shape, 'masked', dtype='U20')
         initial_match_counts = np.zeros(output_shape, dtype=int)
         outlier_counts = np.zeros(output_shape, dtype=int)
         resolved_outlier_min_peak_counts = np.zeros(output_shape, dtype=int)
@@ -9380,7 +8372,7 @@ class HyperData:
         peak_residuals = None
         outlier_probabilities = None
         outlier_model_info = None
-        if reject_peak_outliers:
+        if return_transform and reject_peak_outliers:
             peak_outlier_masks = np.empty(output_shape, dtype=object)
             outlier_ref_indices = np.empty(output_shape, dtype=object)
             outlier_measured_indices = np.empty(output_shape, dtype=object)
@@ -9394,122 +8386,71 @@ class HyperData:
             outlier_probabilities.fill(None)
             outlier_model_info.fill(None)
 
-        for i in tqdm(range(ydim), desc='Computing strain matrices'):
+        rows = tqdm(range(ydim), desc='Computing strain matrices') if progress else range(ydim)
+        for i in rows:
             for j in range(xdim):
                 if real_mask is not None and not real_mask[i, j]:
                     continue
-
                 out_idx = i if squeezed_scan else (i, j)
-                fit_status[out_idx] = 'insufficient_peaks'
-
-                ref_ij = _local_peaks(ref_centers, i, j, squeezed_scan)
-                centers_ij = _local_peaks(centers, i, j, squeezed_scan)
-                weights_ij = _local_weights(intensity_array, i, j, squeezed_scan)
-                reference_peak_count = _clean_peak_set(ref_ij)[0].shape[0]
-                local_outlier_min_peak_pairs = fitter._resolve_outlier_min_peak_pairs(
-                    reference_peak_count
+                peaks = _PeakSelection.prepare(
+                    ref_centers[out_idx] if reference_shape else ref_centers,
+                    centers[out_idx],
+                    intensity_array[out_idx] if weight_shape else intensity_array,
+                    ordered=match_peaks == 'ordered', percentile=intensity_percentile,
+                    clip=intensity_clip,
                 )
-
-                matched = _match_peak_sets(
-                    ref_ij, centers_ij, weights_ij,
-                    _local_hint(initial_rotation, out_idx, 0),
-                    _local_hint(initial_transform, out_idx, 2),
-                    _local_hint(initial_translation, out_idx, 1),
+                fit, status, initial, condition, steps, info = fitter.fit_pattern(
+                    peaks, center, mode=match_peaks, iterations=matching_iterations,
+                    radius=match_radius, rotation=_local_hint(initial_rotation, out_idx, 0),
+                    transform=_local_hint(initial_transform, out_idx, 2),
+                    translation=_local_hint(initial_translation, out_idx, 1),
+                    peak_units=peak_units, ambiguity_ratio=ambiguity_ratio, details=return_transform,
                 )
-                matched_ref, matched_centers, weights, ref_idx, meas_idx, matching_info = matched
-                if matching_information is not None:
-                    matching_information[out_idx] = matching_info
-                fit_status[out_idx] = matching_info['status']
-                initial_match_counts[out_idx] = 0 if matched_ref is None else matched_ref.shape[0]
-                if matched_ref is None or matched_ref.shape[0] < min_peak_pairs:
-                    if fit_status[out_idx] == 'matched':
-                        fit_status[out_idx] = 'insufficient_matches'
+                if return_transform:
+                    matching_information[out_idx] = info
+                fit_status[out_idx] = status
+                initial_match_counts[out_idx] = initial
+                condition_numbers[out_idx] = condition
+                matching_steps[out_idx] = steps
+                reference_counts[out_idx] = peaks.reference_count
+                if peaks.reference_count:
+                    matched_fraction[out_idx] = 0.
+                if fit is None:
+                    if uncertainty_maps:
+                        uncertainty_maps['uncertainty_status'][out_idx] = 'no_fit'
                     continue
-
-                initial_match_counts[out_idx] = matched_ref.shape[0]
-                resolved_outlier_min_peak_counts[out_idx] = (
-                    local_outlier_min_peak_pairs
+                resolved_outlier_min_peak_counts[out_idx] = fitter._resolve_outlier_min_peak_pairs(
+                    peaks.reference_count,
                 )
-
-                try:
-                    (
-                        peak_keep,
-                        residual_distances,
-                        outlier_probability,
-                        local_outlier_model_info,
-                    ) = fitter._reject_peak_outliers(
-                        matched_ref,
-                        matched_centers,
-                        weights,
-                        center,
-                        local_outlier_min_peak_pairs,
+                components = _strain_components(fit.matrix, output_basis, output_frame == 'real', ewpc)
+                exx[out_idx], eyy[out_idx], exy[out_idx], erot[out_idx] = components
+                fit_rmse[out_idx] = fit.rmse
+                relative_fit_rmse[out_idx] = fit.relative_rmse
+                match_counts[out_idx] = np.count_nonzero(fit.keep)
+                outlier_counts[out_idx] = len(fit.keep) - match_counts[out_idx]
+                matched_fraction[out_idx] = match_counts[out_idx] / peaks.reference_count
+                angular_coverage[out_idx], directional_balance[out_idx] = _directional_support(fit, center)
+                if uncertainty_maps:
+                    errors, changes, state = _jackknife_fit(
+                        fitter, fit, center, output_basis, output_frame == 'real', ewpc, components,
                     )
-                    if np.count_nonzero(peak_keep) < min_peak_pairs:
-                        fit_status[out_idx] = 'insufficient_inliers'
-                        continue
-
-                    fit_ref = matched_ref[peak_keep]
-                    fit_centers = matched_centers[peak_keep]
-                    fit_weights = weights[peak_keep] if weights is not None else None
-
-                    design = fit_ref - center
-                    if fit_translation:
-                        safe_weights = None if fit_weights is None else np.maximum(0, np.nan_to_num(fit_weights, nan=0, posinf=0, neginf=0))
-                        if safe_weights is not None and safe_weights.sum() == 0:
-                            safe_weights = None
-                        design = design - np.average(design, axis=0, weights=safe_weights)
-                    if fit_weights is not None:
-                        positive_weights = np.maximum(0, np.nan_to_num(fit_weights, nan=0, posinf=0, neginf=0))
-                        if positive_weights.sum() > 0:
-                            design = design * np.sqrt(positive_weights[:, None])
-                    condition_numbers[out_idx] = np.linalg.cond(design)
-                    transform_matrix, translation = fitter._fit_peak_transform(
-                        fit_ref,
-                        fit_centers,
-                        center,
-                        weights=fit_weights,
-                    )
-
-                    if ewpc:
-                        transform_for_strain = np.linalg.inv(transform_matrix)
-                    else:
-                        transform_for_strain = transform_matrix
-
-                    T = output_basis @ transform_for_strain @ output_basis.T
-                    R, U = polar(T)
-                    rmse, relative_rmse = fitter._fit_residual_quality(
-                        fit_ref, fit_centers, transform_matrix, translation,
-                        center, fit_weights,
-                    )
-                except np.linalg.LinAlgError as exc:
-                    fit_status[out_idx] = 'singular_transform' if 'singular' in str(exc).lower() else 'ill_conditioned'
-                    continue
-
-                rejected_mask = ~peak_keep
-                rejected_count = int(np.count_nonzero(rejected_mask))
-                if output_frame == 'real':
-                    exx[out_idx] = 1 - U[0, 0]
-                    eyy[out_idx] = 1 - U[1, 1]
-                    exy[out_idx] = -U[0, 1]
-                else:
-                    eyy[out_idx] = 1 - U[0, 0]
-                    exx[out_idx] = 1 - U[1, 1]
-                    exy[out_idx] = U[1, 0]
-                erot[out_idx] = np.arctan2(R[1, 0], R[0, 0])
-                fit_rmse[out_idx] = rmse
-                relative_fit_rmse[out_idx] = relative_rmse
-                transforms[out_idx] = transform_matrix
-                translations[out_idx] = translation
-                match_counts[out_idx] = fit_ref.shape[0]
-                outlier_counts[out_idx] = rejected_count
-                fit_status[out_idx] = 'success'
-                if reject_peak_outliers:
-                    peak_outlier_masks[out_idx] = rejected_mask
-                    outlier_ref_indices[out_idx] = ref_idx[rejected_mask]
-                    outlier_measured_indices[out_idx] = meas_idx[rejected_mask]
-                    peak_residuals[out_idx] = residual_distances
-                    outlier_probabilities[out_idx] = outlier_probability
-                    outlier_model_info[out_idx] = local_outlier_model_info
+                    uncertainty_maps['uncertainty_status'][out_idx] = state
+                    for name, value in zip(('exx_se', 'eyy_se', 'exy_se', 'erot_se'), errors):
+                        uncertainty_maps[name][out_idx] = value
+                    if state == 'success':
+                        uncertainty_maps['max_strain_change'][out_idx] = np.nanmax(np.abs(changes[:, :3]))
+                    if return_transform:
+                        info['leave_one_out_changes'] = changes
+                if return_transform:
+                    transforms[out_idx] = fit.matrix
+                    translations[out_idx] = fit.shift
+                    if reject_peak_outliers:
+                        peak_outlier_masks[out_idx] = ~fit.keep
+                        outlier_ref_indices[out_idx] = info['rejected_reference_indices']
+                        outlier_measured_indices[out_idx] = info['rejected_measured_indices']
+                        peak_residuals[out_idx] = fit.residuals
+                        outlier_probabilities[out_idx] = fit.probabilities
+                        outlier_model_info[out_idx] = fit.outlier_info
 
         diagnostics = None
         if return_transform:
@@ -9522,7 +8463,15 @@ class HyperData:
                 'outlier_counts': outlier_counts,
                 'fit_rmse': fit_rmse,
                 'relative_fit_rmse': relative_fit_rmse,
+                'reference_counts': reference_counts,
+                'matched_fraction': matched_fraction,
+                'angular_coverage': angular_coverage,
+                'directional_balance': directional_balance,
+                'uncertainty': uncertainty,
+                **uncertainty_maps,
                 'match_peaks': match_peaks,
+                'matching_iterations': matching_iterations if match_peaks == 'iterative' else 1,
+                'matching_steps': matching_steps,
                 'matching_information': matching_information,
                 'fit_status': fit_status,
                 'condition_numbers': condition_numbers,
@@ -9601,19 +8550,25 @@ class HyperData:
             output_basis_matrix=output_basis.copy(),
             fit_status=fit_status,
             condition_numbers=condition_numbers,
+            matching_steps=matching_steps,
+            reference_counts=reference_counts,
+            matched_fraction=matched_fraction,
+            angular_coverage=angular_coverage,
+            directional_balance=directional_balance,
+            **uncertainty_maps,
         )
         
         
-    def apply_mask(self, r_inner=None, r_outer=None, mask=None, domain=None):
+    def apply_mask(self, r_inner=None, r_outer=None, mask=None, domain=None, *,
+                   center=None, include_outer=False):
         """
         Apply either a real-space selection mask or a reciprocal-space mask.
 
         Parameters
         ----------
         r_inner : float or None, optional
-            Inner radius of a reciprocal-space mask centered on the diffraction
-            pattern midpoint. If ``r_outer`` is omitted, ``r_inner`` defines a
-            filled circular mask. If both are provided, they define an annulus.
+            Inner radius in pixels. If ``r_outer`` is omitted, ``r_inner``
+            defines a filled disk (inclusive). Otherwise defines an annulus.
         r_outer : float or None, optional
             Outer radius of an annular reciprocal-space mask.
         mask : ndarray of bool, optional
@@ -9624,6 +8579,11 @@ class HyperData:
             shape ``(ky, kx)`` and is broadcast across all scan positions.
         domain : {'real', 'reciprocal'} or None, optional
             Domain of an explicit ``mask``. Ignored when using radial masks.
+        center : (Ky, Kx), 'midpoint' or None
+            Pixel origin of a radial mask. Defaults to the current beam,
+            falling back to the subpixel midpoint.
+        include_outer : bool, default False
+            Include the outer radius of an annulus in addition to its inner edge.
 
         Returns
         -------
@@ -9637,13 +8597,16 @@ class HyperData:
         This method never mutates ``self.array`` in place.
         """
 
-        if self.ndim < 3:
-            raise ValueError("The data object must be 3-dimensional or greater.")
+        _require_pattern_axes(self.axis_names, 'apply_mask')
+        if self.ndim not in (3, 4):
+            raise ValueError("apply_mask requires a 3D stack or 4D scan.")
 
         data = self.array
         ky, kx = self.shape[-2], self.shape[-1]
 
         if mask is not None:
+            if center is not None or include_outer:
+                raise ValueError('center and include_outer are only for radial masks.')
             mask = np.asarray(mask, dtype=bool)
 
             if domain == 'real':
@@ -9661,6 +8624,7 @@ class HyperData:
 
                 return self._spawn(
                     data[mask],
+                    operation='apply_mask', parameters=dict(domain=domain, mask=mask),
                     real_units=None,
                     real_conv_factor=None,
                 )
@@ -9673,34 +8637,31 @@ class HyperData:
                         f"got {mask.shape}."
                     )
 
-                return self._spawn(data * mask, preserve_unfold=True)
+                return self._spawn(data * mask, preserve_unfold=True, operation='apply_mask',
+                                   parameters=dict(domain=domain, mask=mask))
 
             raise ValueError(
                 "When 'mask' is provided, 'domain' must be either 'real' or "
                 "'reciprocal'."
             )
 
+        if self.is_polar or self.is_cepstral:
+            raise ValueError('Radial masks require Cartesian diffraction data; supply an explicit mask.')
+        center, _ = _beam_center_pixels(
+            (ky, kx), self.center_beam_metadata, self.reciprocal_conv_factor, center=center,
+        )
+        if r_inner is None:
+            raise ValueError("Provide either an explicit 'mask' or a radius via 'r_inner'.")
         if r_outer is not None:
-            if r_inner is None:
-                raise ValueError("'r_inner' must be provided when 'r_outer' is used.")
-            bool_mask = make_mask(
-                ((ky - 1) / 2, (kx - 1) / 2),
-                (r_inner, r_outer),
-                mask_dim=(ky, kx),
-            )
+            bool_mask = _cartesian_annulus((ky, kx), center, (r_inner, r_outer), include_outer)
         else:
-            if r_inner is None:
-                raise ValueError(
-                    "Provide either an explicit 'mask' or a reciprocal-space "
-                    "radius via 'r_inner'."
-                )
-            bool_mask = make_mask(
-                ((ky - 1) / 2, (kx - 1) / 2),
-                r_inner,
-                mask_dim=(ky, kx),
-            )
+            if not np.isscalar(r_inner) or not np.isfinite(r_inner) or r_inner < 0:
+                raise ValueError('r_inner must be a nonnegative finite radius.')
+            bool_mask = make_mask(center, r_inner, mask_dim=(ky, kx))
 
-        return self._spawn(data * bool_mask, preserve_unfold=True)
+        return self._spawn(data * bool_mask, preserve_unfold=True, operation='apply_mask',
+                           parameters=dict(domain='reciprocal', r_inner=r_inner, r_outer=r_outer,
+                                           center=center, include_outer=include_outer))
     
     @staticmethod
     def _majority_filter_labels(labels, size):
@@ -9727,7 +8688,7 @@ class HyperData:
                      plot3dClusterMap=False, filter_size=None, cluster_cmap=None,
                      filter_iterations=1, outer_ring=None, polar=None,
                      split_disconnected=False, *, detector_units='pixels',
-                     detector_mask=None, intensity_transform='log',
+                     detector_mask=None, center=None, include_outer=False, intensity_transform='log',
                      normalize='none', pca_fit_samples=None, random_state=0,
                      batch_size=None, return_diagnostics=False,
                      include_mean_dps=False, split_connectivity=2,
@@ -9751,8 +8712,14 @@ class HyperData:
             Requested cluster count. Must be None for HDBSCAN, which selects
             its own number of clusters and may label outliers as -1.
         r_centerBeam, outer_ring : float or None
-            Inner exclusion radius and optional outer limit. ``None`` means
-            no inner/outer limit. Values use ``detector_units``.
+            Select ``r_centerBeam <= radius < outer_ring`` in ``detector_units``.
+            None omits the corresponding limit.
+        center : (Ky, Kx), 'midpoint' or None
+            Absolute pixel origin for Cartesian radial selection. Defaults to
+            the stored beam center, then the image midpoint. Use ``'midpoint'``
+            to ignore beam metadata. Polar data already has a fixed origin.
+        include_outer : bool
+            Include pixels exactly on the outer limit, as in ``virtual_image``.
         detector_units : {'pixels', 'auto', 'calibrated'}
             Units for both radii. Pixels remain the default for existing
             notebook calls. On polar data, pixels mean *source Cartesian*
@@ -9842,6 +8809,11 @@ class HyperData:
         decomposition, so squared Euclidean distances weight each pixel by
         ``weight``. PCA and k-means remain the defaults for existing calls.
         """
+        from sklearn.cluster import HDBSCAN, KMeans, MiniBatchKMeans
+        from sklearn.decomposition import IncrementalPCA, MiniBatchNMF
+        from sklearn.mixture import GaussianMixture
+        from threadpoolctl import threadpool_limits
+
         if self.ndim != 4:
             raise ValueError("get_clusters requires a 4D dataset.")
         if n_PCAcomponents is not None and n_components is not None:
@@ -9975,29 +8947,33 @@ class HyperData:
                 "the total number of patterns."
             )
 
-        if self.is_polar:
-            _, detector_factor, detector_mode = self._resolve_polar_radius_units(
-                detector_units
-            )
-            radius_range = (self.polar_metadata or {}).get(
-                'radius_range_pixels', (0.0, float(C - 1)),
-            )
-            if len(radius_range) != 2 or not np.all(np.isfinite(radius_range)):
-                raise ValueError("polar_metadata radius_range_pixels is invalid.")
-            radial_values = np.linspace(*radius_range, C)[:, None]
-            radial_values = np.broadcast_to(radial_values, (C, D))
-        else:
-            _, detector_factor, detector_mode = self._resolve_reciprocal_detector_units(
-                detector_units
-            )
-            yy, xx = np.ogrid[:C, :D]
-            radial_values = np.hypot(yy - (C - 1) / 2, xx - (D - 1) / 2)
-        factor = detector_factor if detector_mode == 'calibrated' else 1.0
+        _, detector_factor, detector_mode = _detector_scale(detector_units, self._coordinate_metadata())
+        radial_selection = r_centerBeam is not None or outer_ring is not None
+        if center is not None and (not radial_selection or self.is_polar):
+            raise ValueError("center requires Cartesian radial selection; set the polar origin in to_polar.")
+        if not isinstance(include_outer, (bool, np.bool_)):
+            raise TypeError("include_outer must be boolean.")
+        if include_outer and outer_ring is None:
+            raise ValueError("include_outer requires outer_ring.")
         detector_selection = np.ones((C, D), dtype=bool)
-        if r_centerBeam is not None:
-            detector_selection &= radial_values > r_centerBeam / factor
-        if outer_ring is not None:
-            detector_selection &= radial_values <= outer_ring / factor
+        detector_center = None
+        if radial_selection:
+            if self.is_cepstral:
+                raise ValueError("Use detector_mask instead of radial diffraction limits for a cepstrum.")
+            if self.is_polar:
+                radius, _, _, dr, _, _ = _polar_grid(self.polar_metadata, (C, D))
+                radial_values = (radius[0] + np.arange(C) * dr)[:, None]
+                detector_center = self.polar_metadata.get('center')
+            else:
+                detector_center, _ = _beam_center_pixels(
+                    (C, D), self.center_beam_metadata, self.reciprocal_conv_factor, center=center,
+                )
+                yy, xx = np.ogrid[:C, :D]
+                radial_values = np.hypot(yy - detector_center[0], xx - detector_center[1])
+            factor = detector_factor if detector_mode == 'calibrated' else 1.0
+            inner = 0.0 if r_centerBeam is None else float(_snap_pixel_indices(r_centerBeam / factor))
+            outer = np.inf if outer_ring is None else float(_snap_pixel_indices(outer_ring / factor))
+            detector_selection &= _annulus_mask(radial_values, inner, outer, include_outer)
         if detector_mask is not None:
             input_mask = np.asarray(detector_mask)
             if input_mask.shape != (C, D) or input_mask.dtype != np.bool_:
@@ -10266,6 +9242,8 @@ class HyperData:
             'normalize': normalize,
             'power': power,
             'detector_units': detector_units,
+            'center_px': detector_center,
+            'include_outer': include_outer,
             'r_centerBeam': r_centerBeam,
             'outer_ring': outer_ring,
             'inertia': (
@@ -10352,6 +9330,7 @@ class HyperData:
             If 'bg_frac' is not within the required range [0, 1] or 'background' is 
             not of the same shape as the diffraction patterns.
         """
+        _require_pattern_axes(self.axis_names, 'remove_bg')
         if not (0 <= bg_frac <= 1):
             raise ValueError("'bg_frac' must be between 0 and 1, inclusive.")
         
@@ -10387,10 +9366,13 @@ class HyperData:
 
         if a_min is not None or a_max is not None:
             np.clip(result, a_min, a_max, out=result)
-        return self._spawn(result, preserve_unfold=True)
+        return self._spawn(result, preserve_unfold=True, operation='remove_bg',
+                           parameters=dict(background=background, bg_frac=bg_frac,
+                                           residual_bg_frac=residual_bg_frac, a_min=a_min,
+                                           a_max=a_max, options=resBg_kwargs))
 
     def to_polar(self,
-                 center: Tuple[float, float] = None,
+                 center: Tuple[float, float] | str | None = None,
                  r_max: float = None,
                  output_shape: Tuple[int, int] = None,
                  order: int = 1,
@@ -10399,7 +9381,7 @@ class HyperData:
                  progress: bool = True
                  ) -> "HyperData":
         """
-        Remap each diffraction pattern from Cartesian ``(ky, kx)`` to polar
+        Remap each diffraction pattern from Cartesian ``(Ky, Kx)`` to polar
         ``(radius, angle)`` coordinates.
 
         The default output samples the largest centered circle that fits inside
@@ -10413,24 +9395,24 @@ class HyperData:
 
         Parameters
         ----------
-        center : tuple of two floats, optional
-            (y_center, x_center) in pixel coordinates. Defaults to the image midpoint.
+        center : (Ky, Kx), 'midpoint' or None, optional
+            Origin in Cartesian pixels. None uses the stored beam center
+            or the subpixel image midpoint. ``'midpoint'`` ignores metadata.
         r_max : float, optional
             Maximum sampled radius in pixels. Defaults to the largest centered
             circle that fits inside the diffraction pattern. If a larger radius
             is requested, out-of-bounds samples are filled with ``fill_value``.
         output_shape : tuple (n_r, n_theta), optional
-            Desired shape of the output polar image. 
-            - n_r = number of radial samples
-            - n_theta = number of angular samples
-            Default: ``(ceil(r_max), ceil(2*pi*r_max))``.
+            Number of radial and angular samples. By default, use
+            ``(max(1, ceil(r_max)), max(4, ceil(2*pi*r_max)))``.
         order : int, default=1
-            The spline interpolation order for map_coordinates (0=nearest,
-            1=bilinear, 3=cubic, etc.). For integer input, interpolation returns
-            floating-point data; nearest-neighbor sampling retains integer dtype.
+            Spline order from 0 to 5 (0=nearest, 1=bilinear, 3=cubic).
+            Interpolation promotes integer input to floating point. Nearest
+            preserves the input dtype if the fill value is representable.
         fill_value : float, optional
-            Value used for out-of-bounds samples if ``r_max`` extends beyond
-            the input diffraction pattern.
+            Value assigned to out-of-bounds samples after any clipping.
+            If needed, a wider output dtype is selected. For nearest sampling
+            of 64-bit counts, use a representable integer fill.
         clip : bool, optional
             If True, apply :func:`clip_values` to each transformed pattern.
             Defaults to False to preserve zeros and sub-unit intensities.
@@ -10443,102 +9425,36 @@ class HyperData:
             New object with shape ``(B, n_r, n_theta)`` for 3D data or
             ``(Ry, Rx, n_r, n_theta)`` for 4D data.
         """
+        _require_pattern_axes(self.axis_names, 'to_polar')
         if self.is_polar or self.is_cepstral:
             raise ValueError('to_polar requires Cartesian diffraction data.')
-        arr = self.array
-        shp = arr.shape
-
-        # 1) Determine input dims and default center/r_max
-        if len(shp) == 4:
-            A, B, C, D = shp
-            height, width = C, D
-        elif len(shp) == 3:
-            A = None
-            B, C, D = shp
-            height, width = C, D
-        else:
-            raise ValueError("HyperData must be 3D (B×C×D) or 4D (A×B×C×D).")
+        if self.ndim not in (3, 4):
+            raise ValueError("to_polar requires a 3D stack or a 4D scan.")
+        height, width = self.pattern_shape
+        _interpolation_dtype(self.dtype, order, clip, fill_value)
 
         (cy, cx), r_max_used, (n_r, n_theta) = _polar_spec(
             (height, width), center, r_max, output_shape,
+            beam_metadata=self.center_beam_metadata, conv_factor=self.reciprocal_conv_factor,
         )
 
-        # 3) Precompute the polar→Cartesian mapping grid
-        #    Radial values from 0 to r_max_used in n_r steps
-        r_vals = np.linspace(0, r_max_used, n_r)
-        #    Theta from -π to +π in n_theta steps
-        theta_vals = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
+        # Increasing theta is clockwise in row-first array coordinates.
+        # Broadcast vectors rather than materializing two auxiliary meshes.
+        radial = np.linspace(0, r_max_used, n_r)[:, None]
+        angles = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
+        coords = np.empty((2, n_r, n_theta))
+        coords[0] = cy + radial * np.sin(angles)
+        coords[1] = cx + radial * np.cos(angles)
+        out_arr = _resample_patterns(
+            self.array, coords, order=order, fill_value=fill_value, clip=clip,
+            progress=progress, description='Diffraction patterns',
+        )
 
-        #    Meshgrid in (r, θ), shape = (n_r, n_theta) when indexing='ij'
-        #    But map_coordinates expects coords stacked as [row_coords; col_coords].
-        theta_grid, r_grid = np.meshgrid(theta_vals, r_vals, indexing='xy')
-        #    Convert to Cartesian (floating) coordinates
-        x_grid = cx + r_grid * np.cos(theta_grid)  # shape: (n_r, n_theta)
-        y_grid = cy + r_grid * np.sin(theta_grid)  # shape: (n_r, n_theta)
-
-        #    Stack into a 2×(n_r·n_theta) array for map_coordinates
-        coords = np.vstack((
-            y_grid.ravel(),  # row indices
-            x_grid.ravel()   # col indices
-        ))
-
-        # 4) Prepare an output array of the correct shape
-        output_dtype = arr.dtype if order == 0 else np.result_type(arr.dtype, np.float32)
-        if A is not None:
-            out_arr = np.zeros((A, B, n_r, n_theta), dtype=output_dtype)
-        else:
-            out_arr = np.zeros((B, n_r, n_theta), dtype=output_dtype)
-
-        # 5) The default r_max already crops to the useful centered circle.
-        # 6) Loop over all slices. The coordinate grid is shared by every
-        # pattern, so the per-pattern work is only interpolation.
-        if A is not None:
-            iterator = np.ndindex(A, B)
-            if progress:
-                iterator = tqdm(
-                    iterator,
-                    total=A * B,
-                    desc="Diffraction patterns",
-                )
-            for i, j in iterator:
-                diff = arr[i, j].astype(output_dtype, copy=False)
-                # Interpolate the 2D slice onto our polar grid
-                polar_flat = map_coordinates(
-                    diff,
-                    coords,
-                    order=order,
-                    mode='constant',
-                    cval=fill_value
-                )
-                # Reshape back to (n_r, n_theta) and clip if requested.
-                polar_img = polar_flat.reshape((n_r, n_theta))
-                if clip:
-                    polar_img = clip_values(polar_img)
-                out_arr[i, j] = polar_img
-        else:
-            iterator = (
-                tqdm(range(B), desc="Diffraction patterns")
-                if progress
-                else range(B)
-            )
-            for j in iterator:
-                diff = arr[j].astype(output_dtype, copy=False)
-                polar_flat = map_coordinates(
-                    diff,
-                    coords,
-                    order=order,
-                    mode='constant',
-                    cval=fill_value
-                )
-                polar_img = polar_flat.reshape((n_r, n_theta))
-                if clip:
-                    polar_img = clip_values(polar_img)
-                out_arr[j] = polar_img
-
-        # 7) Return the new HyperData. The reciprocal calibration is cleared
-        # because the last two axes are now radius/angle, not ky/kx pixels.
+        # The last two axes now describe radius and angle, not Cartesian pixels.
         polar_hd = self._spawn(
             out_arr,
+            operation='to_polar', parameters=dict(center=(cy, cx), r_max=r_max_used, order=order,
+                                                   fill_value=fill_value, clip=clip),
             reciprocal_units=None,
             reciprocal_conv_factor=None,
             center_beam_metadata=None,
@@ -10562,6 +9478,9 @@ class HyperData:
             'output_shape': (n_r, n_theta),
             'cartesian_shape': (height, width),
             'cartesian_center': (cy, cx),
+            'cartesian_origin_beam': _polar_origin_beam(
+                (height, width), (cy, cx), self.center_beam_metadata, self.reciprocal_conv_factor,
+            ),
             'cartesian_reciprocal_units': self.reciprocal_units,
             'cartesian_reciprocal_conv_factor': self.reciprocal_conv_factor,
             'axis_order': ('radius', 'theta'),
@@ -10617,11 +9536,12 @@ class HyperData:
             output midpoint. With ``output_shape='original'``, use the stored
             original Cartesian center when available.
         order : int, optional
-            Spline interpolation order passed to :func:`map_coordinates`.
-            For integer input, interpolation returns floating-point data;
-            nearest-neighbor sampling retains integer dtype.
+            Spline interpolation order (0 through 5). Interpolation promotes
+            integer input to floating point. Nearest preserves its dtype
+            if the fill value is representable.
         fill_value : float, optional
-            Value assigned outside the polar support or outside polar bounds.
+            Value assigned outside the polar support after clipping. Use a
+            representable integer for nearest sampling of 64-bit counts.
         clip : bool, optional
             If True, apply :func:`clip_values` to each reconstructed pattern.
             Defaults to False to preserve zeros and sub-unit intensities.
@@ -10634,7 +9554,10 @@ class HyperData:
             New Cartesian HyperData object. The returned object is not marked
             polar. Its reciprocal calibration is computed from the polar
             ``kr_max`` and the selected Cartesian output radius, so the
-            displayed ``kx``/``ky`` scale matches the polar radial scale.
+            displayed ``Kx``/``Ky`` scale matches the polar radial scale.
+            If the polar origin was a recorded direct beam, full-circle
+            support reaching zero restores its center. A complete retained
+            disk also restores its scaled radius, not its historical fits.
         """
         if not self.is_polar:
             raise ValueError(
@@ -10642,25 +9565,15 @@ class HyperData:
                 "to_polar, or on an object with polar_metadata."
             )
 
-        arr = self.array
-        shp = arr.shape
-        if len(shp) == 4:
-            A, B, n_r, n_theta = shp
-        elif len(shp) == 3:
-            A = None
-            B, n_r, n_theta = shp
-        else:
-            raise ValueError(
-                "Polar HyperData must be 3D (B, R, Theta) or 4D "
-                "(Ry, Rx, R, Theta)."
-            )
+        if self.ndim not in (3, 4):
+            raise ValueError("to_cartesian requires a 3D polar stack or a 4D scan.")
+        n_r, n_theta = self.pattern_shape
+        _interpolation_dtype(self.dtype, order, clip, fill_value)
 
         metadata = self.polar_metadata or {}
         radius, radial_support, theta_support, radial_step, theta_start, theta_step = _polar_grid(
             metadata, (n_r, n_theta),
         )
-        if isinstance(order, (bool, np.bool_)) or not isinstance(order, (int, np.integer)) or not 0 <= order <= 5:
-            raise ValueError('order must be an integer from 0 to 5.')
         use_original_canvas = False
         if output_shape is None:
             output_shape = (2 * n_r, 2 * n_r)
@@ -10704,87 +9617,28 @@ class HyperData:
         if not np.isfinite(output_radius_pixels) or output_radius_pixels <= 0:
             raise ValueError("The output Cartesian radius must be positive.")
 
-        y_grid, x_grid = np.indices((height, width), dtype=float)
-        dy = y_grid - cy
-        dx = x_grid - cx
-        radius_grid = np.sqrt(dx**2 + dy**2)
-        source_radius = radius_grid * r_max / output_radius_pixels
+        y_grid, x_grid = np.ogrid[:height, :width]
+        dy, dx = y_grid - cy, x_grid - cx
+        source_radius = np.hypot(dy, dx) * (r_max / output_radius_pixels)
         radius_coord = (
             (source_radius - radius[0]) / radial_step if radial_step > 0
-            else np.zeros_like(radius_grid)
+            else np.zeros_like(source_radius)
         )
         theta_degrees = np.degrees(np.arctan2(dy, dx))
         theta_unwrapped = theta_support[0] + np.mod(theta_degrees - theta_support[0], 360.0)
         theta_coord = (theta_unwrapped - theta_start) / theta_step
-        periodic = np.isclose(theta_support[1] - theta_support[0], 360.0)
+        periodic = _full_turn(theta_support)
         if periodic:
             theta_coord %= n_theta
-        # Only theta wraps. Radial edge samples extend to their declared
-        # support after averaging, but missing annuli/sectors stay filled.
-        angular_pad = max(1, order + 1)
-        coords = np.vstack((
-            radius_coord.ravel(),
-            theta_coord.ravel() + angular_pad,
-        ))
+        # A cropped annulus or sector cannot provide data outside its support.
         outside_support = (source_radius < radial_support[0]) | (source_radius > radial_support[1])
         if not periodic:
             outside_support |= theta_unwrapped >= theta_support[1]
-        outside_support = outside_support.ravel()
-
-        output_dtype = arr.dtype if order == 0 else np.result_type(arr.dtype, np.float32)
-        if A is not None:
-            out_arr = np.full((A, B, height, width), fill_value, dtype=output_dtype)
-        else:
-            out_arr = np.full((B, height, width), fill_value, dtype=output_dtype)
-
-        if A is not None:
-            iterator = np.ndindex(A, B)
-            if progress:
-                iterator = tqdm(
-                    iterator,
-                    total=A * B,
-                    desc="Cartesian diffraction patterns",
-                )
-            for i, j in iterator:
-                polar_img = arr[i, j].astype(output_dtype, copy=False)
-                polar_for_interp = np.pad(
-                    polar_img, ((0, 0), (angular_pad, angular_pad)),
-                    mode='wrap' if periodic else 'edge',
-                )
-                cart_flat = map_coordinates(
-                    polar_for_interp,
-                    coords,
-                    order=order,
-                    mode='nearest',
-                )
-                cart_img = cart_flat.reshape((height, width))
-                if clip:
-                    cart_img = clip_values(cart_img)
-                cart_img.ravel()[outside_support] = fill_value
-                out_arr[i, j] = cart_img
-        else:
-            iterator = (
-                tqdm(range(B), desc="Cartesian diffraction patterns")
-                if progress
-                else range(B)
-            )
-            for j in iterator:
-                polar_img = arr[j].astype(output_dtype, copy=False)
-                polar_for_interp = np.pad(
-                    polar_img, ((0, 0), (angular_pad, angular_pad)),
-                    mode='wrap' if periodic else 'edge',
-                )
-                cart_flat = map_coordinates(
-                    polar_for_interp,
-                    coords,
-                    order=order,
-                    mode='nearest',
-                )
-                cart_img = cart_flat.reshape((height, width))
-                if clip:
-                    cart_img = clip_values(cart_img)
-                cart_img.ravel()[outside_support] = fill_value
-                out_arr[j] = cart_img
+        out_arr = _resample_patterns(
+            self.array, (radius_coord, theta_coord), order=order, fill_value=fill_value,
+            clip=clip, progress=progress, description='Cartesian diffraction patterns',
+            periodic=periodic, outside=outside_support,
+        )
 
         radius_factor = metadata.get('radius_conv_factor')
         if radius_factor is None:
@@ -10798,15 +9652,24 @@ class HyperData:
             metadata.get('cartesian_reciprocal_units'),
         )
         reciprocal_conv_factor = r_max * radius_factor / output_radius_pixels
-        if reciprocal_units is None:
-            reciprocal_units = 'pixels'
+        if reciprocal_units is None or (
+                reciprocal_units == 'pixels' and metadata.get('cartesian_reciprocal_units') is None):
+            # Do not turn an uncalibrated input into a calibrated detector:
+            # "auto" and "calibrated" should still refer to the actual units.
+            reciprocal_units = reciprocal_conv_factor = None
+        beam = _reconstructed_beam(
+            metadata, (height, width), (cy, cx), radial_support,
+            output_radius_pixels, reciprocal_units, reciprocal_conv_factor,
+        )
 
         return self._spawn(
             out_arr,
+            operation='to_cartesian', parameters=dict(center=(cy, cx), order=order,
+                                                       fill_value=fill_value, clip=clip),
             reciprocal_units=reciprocal_units,
             reciprocal_conv_factor=reciprocal_conv_factor,
             polar_metadata=None,
-            center_beam_metadata=None,
+            center_beam_metadata=beam,
         )
 
     def get_average_clusters(self,
@@ -10902,12 +9765,14 @@ class HyperData:
         if domain == 'real':
             return self._spawn(
                 avg,
+                operation='get_average_clusters', parameters=dict(domain=domain, cluster_map=cluster_map),
                 real_units=None,
                 real_conv_factor=None,
             )
 
         return self._spawn(
             avg,
+            operation='get_average_clusters', parameters=dict(domain=domain, cluster_map=cluster_map),
             reciprocal_units=None,
             reciprocal_conv_factor=None,
         )
@@ -10976,6 +9841,7 @@ class HyperData:
         if threshold is None:
             return self._spawn(
                 stdev_arr,
+                operation='get_stdev_clusters', parameters=dict(cluster_map=cluster_map, logScale=logScale, power=power),
                 real_units=None,
                 real_conv_factor=None,
             )
@@ -11006,6 +9872,8 @@ class HyperData:
 
         return self._spawn(
             bool_arr,
+            operation='get_stdev_clusters', parameters=dict(cluster_map=cluster_map, threshold=threshold,
+                                                           r_min=r_min, r_max=r_max, logScale=logScale, power=power),
             real_units=None,
             real_conv_factor=None,
         )
@@ -11053,7 +9921,7 @@ class ReciprocalSpace:
         )
 
         if units is not None or conv_factor is not None:
-            self.set_scale(units=units, conv_factor=conv_factor)
+            self.units, self.conv_factor = HyperData._validate_scale(units, conv_factor, 'reciprocal')
 
     @property
     def is_polar(self):
@@ -11080,23 +9948,23 @@ class ReciprocalSpace:
         Returns
         -------
         ReciprocalSpace
-            The current object, updated in place.
+            The current object, updated in place. The direct beam stays at the
+            same pixels. Recalibrate Cartesian data before converting coordinates.
         """
-        if units is None or conv_factor is None:
-            raise ValueError("'units' and 'conv_factor' must both be provided.")
-        if not isinstance(units, str) or not units.strip():
-            raise ValueError("'units' must be a non-empty string.")
-        if not np.isscalar(conv_factor) or conv_factor <= 0:
-            raise ValueError("'conv_factor' must be a positive scalar.")
-
-        self.units = units.strip()
-        self.conv_factor = float(conv_factor)
-        return self
+        units, factor = HyperData._validate_scale(units, conv_factor, 'reciprocal')
+        return self._update_scale(units, factor)
 
     def clear_scale(self):
-        """Remove any stored reciprocal-space calibration."""
-        self.units = None
-        self.conv_factor = None
+        """Remove Cartesian calibration while retaining beam geometry in pixels."""
+        return self._update_scale(None, None)
+
+    def _update_scale(self, units, factor):
+        if self.is_polar or self.is_cepstral:
+            raise ValueError('Reciprocal calibration requires Cartesian diffraction axes.')
+        self.center_beam_metadata = _recalibrated_beam(
+            self.center_beam_metadata, self.shape, self.conv_factor, units, factor,
+        )
+        self.units, self.conv_factor = units, factor
         return self
 
     def _resolve_scale(self, units=None, conv_factor=None):
@@ -11118,17 +9986,7 @@ class ReciprocalSpace:
 
     def _format_unit_text(self, units):
         """Return a display-friendly unit label."""
-        if units is None:
-            return "px"
-
-        normalized = units.lower().replace(" ", "")
-        if normalized in {'inv_ang', 'invang', 'a-1', 'a^-1', 'å^-1', 'å-1', 'ang^-1', 'ang-1'}:
-            return r"Å$^{-1}$"
-        if normalized in {'mrad', 'mrads'}:
-            return "mrad"
-        if normalized in {'deg', 'degree', 'degrees'}:
-            return r"$^\circ$"
-        return units
+        return _format_reciprocal_unit_text(units)
 
     def _axis_extent(self, conv_factor=None):
         """
@@ -11350,6 +10208,7 @@ class ReciprocalSpace:
              scale_bar_position=None,
              scale_bar_color='white',
              scale_bar_label=True,
+             center=None,
              **scatter_kwargs):
         """
         Visualize the diffraction pattern stored in this ReciprocalSpace object.
@@ -11414,6 +10273,11 @@ class ReciprocalSpace:
             ``'cartesian'`` preserves the current rectangular display,
             including an angle-versus-radius view for stored polar data.
             ``'polar'`` displays a circular radius/angle projection.
+        center : (Ky, Kx), 'midpoint' or None, optional
+            For the circular preview of Cartesian diffraction data, center the
+            image, mask and scatter overlay on an absolute pixel pair. Defaults
+            to the current beam center or, if unavailable, the image midpoint.
+            Stored polar and cepstral data already have a defined origin.
         grid : bool, optional
             Draw coordinate grid lines. The grid also appears with ``axes=False``.
         grid_ticks : int or (int, int), optional
@@ -11478,6 +10342,7 @@ class ReciprocalSpace:
             scale_bar_position=scale_bar_position,
             scale_bar_color=scale_bar_color,
             scale_bar_label=scale_bar_label,
+            center=center,
             **scatter_kwargs,
         )
     
@@ -11497,8 +10362,8 @@ class ReciprocalSpace:
         radius : float or None, optional
             Direct-beam radius. Interpreted according to ``beam_units`` when
             provided explicitly.
-        center : array-like of two floats or None, optional
-            Direct-beam center as ``(ky, kx)``. Pixel centers are array
+        center : (Ky, Kx), 'midpoint' or None, optional
+            Beam center or ``'midpoint'``. Pixel centers are array
             coordinates. Calibrated centers are reciprocal coordinates
             relative to the diffraction origin, with positive ``ky`` upward
             and positive ``kx`` to the right.
@@ -11528,7 +10393,7 @@ class ReciprocalSpace:
                 "ReciprocalSpace.block_direct_beam requires a single 2D "
                 "diffraction pattern."
             )
-        if self.is_polar:
+        if self.is_polar or self.is_cepstral:
             raise ValueError(
                 "block_direct_beam currently expects Cartesian reciprocal "
                 "axes. Apply it before converting to polar coordinates, or "
@@ -11554,7 +10419,7 @@ class ReciprocalSpace:
                 "radius, center, and beam_units."
             )
 
-        output_dtype = np.result_type(self.array.dtype, np.asarray(fill_value).dtype)
+        output_dtype = _fill_dtype(self.array.dtype, fill_value)
         blocked = self.array.astype(output_dtype, copy=True)
         blocked[beam_mask] = fill_value
 
@@ -11613,20 +10478,7 @@ class ReciprocalSpace:
             kxlim, kx, name='kxlim', axis=1, allow_fractional_index=True,
         )
     
-        # Integer boundaries for extraction
-        y0, y1 = int(np.floor(kylim_range[0])), int(np.ceil(kylim_range[1]))
-        x0, x1 = int(np.floor(kxlim_range[0])), int(np.ceil(kxlim_range[1]))
-    
-        # Detect if subpixel cropping is requested
-        subpixel = not all(
-            float(value).is_integer() for value in kylim_range + kxlim_range
-        )
-    
-        # Default output shape
         kshape = _reciprocal_crop_shape(kylim_range, kxlim_range, kshape)
-    
-        if kshape[0] != kshape[1]:
-            print(f"Warning: Non-square output shape {kshape}. Proceeding anyway.")
     
         cropped = _resample_reciprocal_crop(
             self.array, kylim_range, kxlim_range, kshape,
@@ -11653,8 +10505,11 @@ class ReciprocalSpace:
         Missing pixels near detector edges are treated as zero, as with a
         zero-padded diffraction pattern, without padding the whole image.
         """
+        if self.array.ndim != 2 or self.is_polar:
+            raise ValueError("get_spotCenter requires a 2D Cartesian pattern.")
+        radius = _peak_radii(r, 1)[0]
         return _spot_center_from_array(
-            self.array, ky, kx, r, method=method, plotSpot=plotSpot
+            self.array, ky, kx, radius, method=method, plotSpot=plotSpot
         )
     
     def get_centers(self, r, ref_coords, show=False, method='CoM'):
@@ -11665,18 +10520,9 @@ class ReciprocalSpace:
         selects center of mass, axis-aligned Gaussian, or rotated elliptical
         Gaussian fitting.
         """
-
-        assert len(self.shape) == 2, "Input data must be of 2-dimensional"
-
-        num_peaks = len(ref_coords)
-        radii = _peak_radii(r, num_peaks)
-        centers = np.zeros((num_peaks, 2))
-        for j in range(num_peaks):
-            centers[j] = self.get_spotCenter(
-                ref_coords[j, 0], ref_coords[j, 1],
-                radii[j] + 1e-10, method, show,
-            )
-        return centers
+        if self.array.ndim != 2 or self.is_polar:
+            raise ValueError("get_centers requires a 2D Cartesian pattern.")
+        return _peak_centers_from_array(self.array, r, ref_coords, method=method, show=show)
 
     #TODO: enable functionality for 4-fold symmetry as well
     #TODO: automatically find the number of peaks on each order by looking at the 
@@ -11760,6 +10606,8 @@ class ReciprocalSpace:
         array, calibration or detector state.
         """
     
+        if self.is_polar or self.array.ndim != 2:
+            raise ValueError("get_intensities requires a 2D Cartesian pattern.")
         array = self.array if _array is None else np.asarray(_array)
         if _array is not None:
             if array.shape != self.shape or array.ndim != 2 or array.dtype.kind not in 'biuf':
@@ -11828,24 +10676,23 @@ class ReciprocalSpace:
             and 'grimms_ring' methods).
         """
         
-        bg_methods = ['rings', 'rings_mean', 'grimms_ring']
-        assert bg_method in bg_methods, f"Input 'method' must be one of the follwing: {bg_method}"
-        
+        if self.is_polar or self.array.ndim != 2:
+            raise ValueError("get_residualBg requires a 2D Cartesian pattern.")
+        if bg_method not in ('rings', 'rings_mean', 'grimms_ring'):
+            raise ValueError("bg_method must be 'rings', 'rings_mean', or 'grimms_ring'.")
+        centers = _peak_pixels(centers)
+        valid = np.isfinite(centers).all(axis=1)
+        if bg_method in ('rings', 'rings_mean'):
+            if (not isinstance(r_spots, tuple) or len(r_spots) != 2
+                    or not np.isfinite(r_spots).all() or not 0 <= r_spots[0] < r_spots[1]):
+                raise ValueError("r_spots must be an (inner, outer) tuple with 0 <= inner < outer.")
         A, B = self.shape
-        dp_center = ((A-1)/2, (B-1)/2)
-        
-        if bg_method=='rings':
-            if not isinstance(r_spots, tuple):
-                raise ValueError(""""For the 'rings' method, the input parameter 
-                                     'r_spots' must be a tuple specifying the inner 
-                                     and outer radius of bg. region arounf each each spot""")
-            
-            res_bgs = np.zeros(len(centers))
+        if bg_method == 'rings':
+            res_bgs = np.full(len(centers), np.nan)
             dp_mask = np.zeros_like(self.array, dtype=bool) if show else None
-            # We collect multiple values for the intensities corresponding to each Bragg peak
-            for c_idx, center in enumerate(centers):
-                cy, cx = center
-                extent = abs(r_spots[1])
+            for c_idx in np.flatnonzero(valid):
+                cy, cx = centers[c_idx]
+                extent = r_spots[1]
                 y0 = max(0, int(np.floor(cy - extent)))
                 y1 = min(A, int(np.ceil(cy + extent)) + 1)
                 x0 = max(0, int(np.floor(cx - extent)))
@@ -11865,27 +10712,16 @@ class ReciprocalSpace:
                 self._spawn(self.array * dp_mask).show(**kwargs)
             return res_bgs
      
-        if bg_method=='rings_mean':            
-            if not isinstance(r_spots, tuple):
-                raise ValueError(""""For the 'rings_mean' method, the input parameter 
-                                     'r_spots' must be a tuple specifying the inner 
-                                     and outer radius of bg. region arounf each each spot""")
-            # In this case, a ring is drawn araound every spot
-            bool_mask = make_mask(centers, r_spots, mask_dim=(A,B))
-        
-        if bg_method=='grimms_ring':
+        if not np.any(valid):
+            return np.nan
+        centers = centers[valid]
+        if bg_method == 'rings_mean':
+            bool_mask = make_mask(centers, r_spots, mask_dim=self.shape)
+        else:
+            dp_center = self._peak_search_center(None)
             if isinstance(r_spots, tuple):
-                raise ValueError(""""For the 'grimms_ring' method, the input parameter 
-                                     'r_spots' must be an integer or float specifying 
-                                     the radius to blank each spot""")
-            
-            # If not defined, we define a ring thickness equal to 1.5 times the radii of the enclosed Bragg peaks
-            # Note that larger ring thickness may result in inaccurate results due to enclosing signal from other
-            # Bragg peaks
-            if isinstance(r_spots, (list, np.ndarray)):
-                r_mean = np.mean(np.array(r_spots))
-            else:
-                r_mean = r_spots
+                raise ValueError("grimms_ring requires spot radii, not an (inner, outer) tuple.")
+            r_mean = _peak_radii(r_spots, len(valid))[valid].mean()
             if t_ring is None:
                 t_ring = 1.5*r_mean
             elif not isinstance(t_ring, (int, float)):
@@ -11900,18 +10736,17 @@ class ReciprocalSpace:
             
             # We combine the masks enclosing the Bragg peaks and the annular region covering them
             spots_mask = make_mask(centers, r_mean, mask_dim=(A,B), invert=True)
-            annular_mask = make_mask(dp_center, (r_ring - t_ring/2, r_ring + t_ring/2))
-            
+            annular_mask = make_mask(
+                dp_center, (max(0, r_ring - t_ring / 2), r_ring + t_ring / 2),
+                mask_dim=self.shape,
+            )
             bool_mask = np.logical_and(spots_mask, annular_mask)
-        
-        # Apply mask
-        masked_dp = self.array * bool_mask
-        
+
         if show:
-            self._spawn(masked_dp).show(**kwargs)
-        
-        # Return the average background value per pixel
-        return np.sum(masked_dp)/np.sum(bool_mask)
+            self._spawn(self.array * bool_mask).show(**kwargs)
+        if not bool_mask.any():
+            return np.nan
+        return np.mean(self.array, where=bool_mask, dtype=np.float64)
     
     @staticmethod
     @lru_cache(maxsize=32)
@@ -11964,30 +10799,9 @@ class ReciprocalSpace:
 
     def _peak_search_center(self, center):
         """Resolve a pixel center from an explicit value or current beam metadata."""
-        if center is not None:
-            return _validate_center_pair(center, 'center')
-
-        metadata = self.center_beam_metadata
-        if metadata is not None:
-            if not isinstance(metadata, dict):
-                raise ValueError("center_beam_metadata must be a dictionary or None.")
-            if 'shape' in metadata:
-                try:
-                    metadata_shape = tuple(metadata['shape'])
-                except TypeError as exc:
-                    raise ValueError(
-                        "center_beam_metadata['shape'] must be a 2D shape."
-                    ) from exc
-                if metadata_shape != tuple(self.shape):
-                    raise ValueError(
-                        "center_beam_metadata has a stale pattern shape; "
-                        "provide center explicitly or update the metadata."
-                    )
-            for key in ('center_px', 'mean_fit_center_px'):
-                if key in metadata:
-                    return _validate_center_pair(metadata[key], f'metadata[{key!r}]')
-
-        return ((self.shape[0] - 1) / 2.0, (self.shape[1] - 1) / 2.0)
+        return _beam_center_pixels(
+            self.shape, self.center_beam_metadata, self.conv_factor, center=center,
+        )[0]
 
     def get_peaks(self,
                   radius: float,
@@ -12906,14 +11720,19 @@ class RealSpace:
         """Return calibrated ``(y, x)`` pixel spacing, or None."""
         return None if self.conv_factor is None else _real_spacing_pair(self.conv_factor)
 
-    def set_scale(self, units: str, conv_factor):
-        """Attach scalar or ``(y, x)`` real-space calibration."""
+    def set_scale(self, units: str, conv_factor, *, origin=None):
+        """Set scalar or ``(y, x)`` spacing, converting the old scan origin.
+
+        For an explicit first pixel position, pass ``origin=(y, x)`` in the
+        new units. Otherwise known length units preserve the physical origin.
+        """
         if units is None or conv_factor is None:
             raise ValueError("'units' and 'conv_factor' must both be provided.")
         if not isinstance(units, str) or not units.strip():
             raise ValueError("'units' must be a non-empty string.")
 
         factor = _normalize_real_spacing(conv_factor)
+        self.origin = _recalibrated_origin(self.origin, self.units, units.strip(), origin)
         self.units = units.strip()
         self.conv_factor = factor
         return self
@@ -12932,17 +11751,7 @@ class RealSpace:
 
     def _format_unit_text(self, units):
         """Return a display-friendly unit label."""
-        if units is None:
-            return "px"
-
-        normalized = units.lower().replace(" ", "")
-        if normalized in {'ang', 'angstrom', 'angstroms', 'å', 'ångström', 'a'}:
-            return "Å"
-        if normalized in {'nm', 'nanometer', 'nanometers'}:
-            return "nm"
-        if normalized in {'um', 'µm', 'micron', 'microns'}:
-            return "µm"
-        return units
+        return _format_real_unit_text(units)
 
     def _axis_extent(self, conv_factor=None):
         """Return image-edge limits for a top-left row-zero convention."""
@@ -13102,7 +11911,7 @@ class RealSpace:
              scale_bar=None, scale_bar_position='left',
              scale_bar_color='white', scale_bar_label=True,
              coords_units='pixels', y=None, x=None,
-             percentiles=None, symmetric=False,
+             percentiles=None, symmetric=False, mask=None,
              **scatter_kwargs):
         """Display the image on new or existing Matplotlib axes.
 
@@ -13136,6 +11945,9 @@ class RealSpace:
             omitted. Explicit limits take priority.
         symmetric : bool, optional
             Use color limits symmetric around zero, useful for strain maps.
+        mask : 2D Boolean array or None
+            Show only True pixels. False pixels are masked for display and
+            excluded from color scaling. The source image remains unchanged.
 
         Returns
         -------
@@ -13171,5 +11983,6 @@ class RealSpace:
             x=x,
             percentiles=percentiles,
             symmetric=symmetric,
+            mask=mask,
             **scatter_kwargs,
         )

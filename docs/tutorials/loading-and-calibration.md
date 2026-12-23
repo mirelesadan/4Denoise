@@ -16,10 +16,13 @@ is installed.
 ## What You Will Learn
 
 - Interpret `(Ry, Rx, Ky, Kx)` and distinguish a 3D stack from a known 2D scan.
+- Inspect file headers with `HyperData.inspect()` and verify labeled HDF5
+  normalization using a deliberately transposed dataset.
 - Load NumPy, generic HDF5, MATLAB and raw data, selecting datasets explicitly.
 - Define units per pixel, unequal scan steps, and the scan origin.
 - Separate physical scan selections from pixel indices and display units.
-- Save supported metadata with the pixels and reopen the result.
+- Save supported metadata with the pixels, reopen the result, and inspect
+  [processing history](../guides/io-and-calibration.md#processing-history).
 - Choose eager `HyperData` loading or a read-only `DiffractionSource`.
 
 ## Data and Requirements

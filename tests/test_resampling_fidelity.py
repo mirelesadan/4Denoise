@@ -77,6 +77,54 @@ class ResamplingFidelityTests(unittest.TestCase):
                     polar.array[(0,) * len(stack_shape) + (0, 0)], 3.5
                 )
 
+    def test_nearest_rotation_and_polar_maps_preserve_detector_values_exactly(self):
+        for dtype, count in [(np.uint64, 2**64 - 3), (np.int64, -(2**63) + 11),
+                             (np.float16, 10.25), (np.bool_, True)]:
+            with self.subTest(dtype=dtype):
+                source = np.full((2, 9, 9), count, dtype=dtype)
+                source[0, 4, 7] = 0
+                data = fd.HyperData(source)
+                polar = data.to_polar(order=0, output_shape=(5, 12), progress=False)
+                np.testing.assert_array_equal(polar.array[1], source[1, 4, 4])
+                self.assertEqual(polar.dtype, source.dtype)
+                np.testing.assert_array_equal(polar.array[:, 3, 0], source[:, 4, 7])
+                shift = polar.rotate_dps(15, order=0, progress=False)
+                np.testing.assert_array_equal(shift.array, np.roll(polar.array, -1, axis=-1))
+                cart = polar.to_cartesian(output_shape='original', order=0, progress=False)
+                self.assertEqual(cart.dtype, source.dtype)
+                np.testing.assert_array_equal(cart.array[:, 4, 7], source[:, 4, 7])
+                np.testing.assert_array_equal(cart.array[:, 4, 4], source[:, 4, 4])
+                rotated = data.rotate_dps(90, order=0, progress=False)
+                np.testing.assert_array_equal(rotated.array, np.rot90(source, axes=(-2, -1)))
+
+    def test_fill_values_are_not_unsigned_wrapped_rounded_or_clipped(self):
+        data = fd.HyperData(np.zeros((1, 2, 9, 9), dtype=np.uint16))
+        for fill in (-1, 0.5, 70000):
+            with self.subTest(fill=fill):
+                polar = data.to_polar(r_max=7, output_shape=(8, 24), progress=False,
+                                      fill_value=fill, order=0, clip=True)
+                np.testing.assert_array_equal(polar.array[..., -1, 0], fill)
+                np.testing.assert_array_equal(polar.array[..., 0, :], 1)
+                result = data.to_polar(order=0, progress=False).to_cartesian(
+                    output_shape='original', fill_value=fill, order=0, clip=True, progress=False,
+                )
+                np.testing.assert_array_equal(result.array[..., 0, 0], fill)
+                np.testing.assert_array_equal(result.array[..., 4, 4], 1)
+        for kw in [dict(order=True), dict(order=6), dict(order=1.5), dict(clip='False'),
+                   dict(fill_value=[0, 1])]:
+            with self.assertRaises(ValueError):
+                data.to_polar(progress=False, **kw)
+        with self.assertRaisesRegex(ValueError, '64-bit'):
+            fd.HyperData(data.array.astype(np.uint64)).to_polar(order=0, fill_value=-1)
+        high = fd.HyperData(np.full((2, 9, 9), 2**64 - 3, dtype=np.uint64))
+        with self.assertRaisesRegex(ValueError, '64-bit'):
+            high.block_direct_beam(radius=2, fill_value=-1)
+        kept = high.block_direct_beam(radius=2, fill_value=0.)
+        np.testing.assert_array_equal(kept.array[..., 0, 0], high.array[..., 0, 0])
+        clipped = fd.HyperData(data.array.astype(bool)).to_polar(order=0, clip=True, progress=False)
+        self.assertEqual(clipped.dtype, np.bool_)
+        self.assertTrue(clipped.array.all())
+
     def test_cartesian_interpolation_keeps_subpixel_values_for_3d_and_4d(self):
         image = np.broadcast_to(
             np.arange(5, dtype=np.uint16)[:, None], (5, 16)

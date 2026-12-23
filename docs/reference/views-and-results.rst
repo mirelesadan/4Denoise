@@ -48,6 +48,12 @@ Diffraction patterns
 Analysis results
 ----------------
 
+.. autoclass:: fourdenoise.AlignmentPreview
+   :members: radius_px, output_shape, retained_fraction, show
+
+.. autoclass:: fourdenoise.AlignmentDiagnostics
+   :members: accepted_mask, valid_mask, displacement_px, magnitude_px, residual_px, retained_fraction, radius_fit_position, search_boundary_mask, reference_at_boundary, brightest_pixel_px, show
+
 .. autoclass:: fourdenoise.BraggnessResult
    :members: as_real_space
 
@@ -61,11 +67,14 @@ Analysis results
    :members: observed_mask
 
 .. autoclass:: fourdenoise.PeakScanResult
-   :members: scan_shape, peak_counts, observed_peak_counts
+   :members: scan_shape, peak_counts, observed_peak_counts, diagnostics, plot_diagnostics, plot_examples
 
 .. automethod:: fourdenoise.PeakScanResult.load
 
 .. automethod:: fourdenoise.PeakScanResult.copy
+
+.. autoclass:: fourdenoise.PeakDiagnostics
+   :members: scan_shape, processed_mask, load, show
 
 ``PeakDetectionResult`` describes one pattern's detections. ``PeakScanResult``
 contains scan-indexed ragged arrays and optional integrated intensities;
@@ -76,4 +85,4 @@ not the saved diffraction-array format. See the
 masked entries, and selective numeric-table reads.
 
 .. autoclass:: fourdenoise.StrainResult
-   :members: valid_mask, as_real_space
+   :members: valid_mask, quality_mask, as_real_space, plot_matches, plot_diagnostics, plot_reliability

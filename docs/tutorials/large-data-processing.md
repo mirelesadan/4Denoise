@@ -18,8 +18,12 @@ path, not a multi-GB process-RAM benchmark or original microscope acquisition.
 
 ## What You Will Learn
 
-- Inspect shape, dtype, numerical size, calibration, and reader chunk information.
+- Inspect stored and effective axes, dtype, byte size, calibration and chunk information.
 - Read owned patterns and compute bounded mean/std reductions and virtual images.
+- Preview beam alignment from selected patterns without warping the scan.
+- Inspect the processing history of a reopened, streamed output file.
+- Calculate Braggness and compare an on-disk median with a single-pattern filter
+  on the synthetic fixture, without loading the scan into memory.
 - Iterate independent blocks without collecting them, preserving global scan origins.
 - Write peaks incrementally and read selected numeric table slices with h5py.
 - Resize scan/detector axes and write polar/Cartesian transforms directly to disk.
@@ -28,7 +32,7 @@ path, not a multi-GB process-RAM benchmark or original microscope acquisition.
 
 The native default needs no external data, simulator, or optional microscopy
 reader. It constructs a `(12, 16, 64, 64)` uint16 dataset with HDF5 storage
-chunks and processes it through separate read-only source contexts. Its seven
+chunks and processes it through separate read-only source contexts. Its
 figures inspect compact results, selected peaks, polar axes, and lossy
 reconstruction. All output paths are owned temporary files.
 
@@ -37,7 +41,9 @@ reconstruction. All output paths are owned temporary files.
 Diffraction input and full transform outputs stay on disk. Mean/std patterns,
 scan maps, selected peaks, and figures remain in RAM by design. The custom
 loop checks coverage and agrees with source reductions, without retaining
-blocks. No full `DiffractionSource.load` or `PeakScanResult.load` is used.
+blocks. `PeakDiagnostics.load` reads summary maps without loading all
+coordinates; only a selected pattern's coordinates are read separately.
+No full `DiffractionSource.load` or `PeakScanResult.load` is used.
 
 `working_memory_mb` budgets estimated numerical work buffers, not total
 process RAM. Reader/HDF5/OS caches, metadata, custom work, allocators, plotting,

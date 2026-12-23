@@ -17,6 +17,24 @@ Activate the intended environment and run `python -m pip install -e .`
 from this repository. Select the matching Jupyter kernel, then restart it
 to reload edited source code.
 
+An older editable install can find `fourdenoise.py` but miss newly added
+modules such as `fourdenoise_axes`. If importing fails, check the paths
+**before** importing anything from the package:
+
+```python
+import importlib.util
+import sys
+
+print(sys.executable)
+for name in ("fourdenoise", "fourdenoise_axes", "fourdenoise_sources"):
+    spec = importlib.util.find_spec(name)
+    print(name, spec.origin if spec else "not found")
+```
+
+The three files should come from the same checkout, or the same installed
+package directory. Test from outside the repository as well: a notebook
+beside the source files can mask a stale editable installation.
+
 ## A Raw File Has the Wrong Shape
 
 Binary `.raw` data does not describe its own dimensions or byte order.
@@ -27,6 +45,8 @@ not clip values below one or repair NaNs unless requested.
 
 ## An HDF5 File Has Multiple Datasets
 
+Call `HyperData.inspect(path, print_info=True)` first. An ambiguous native
+HDF5 file returns `candidates` with dataset paths, shapes and dtypes.
 Pass `hdf5_dataset="/path/to/array"` to select the intended numeric data.
 For a multi-gigabyte file, use `HyperData.open_hdf5(...)` and
 the format-independent `HyperData.open(...)` rather than an eager
@@ -53,6 +73,12 @@ before assuming a vendor acquisition has been validated.
 Native HDF5 uses `hdf5_dataset="/entry/data"`. Rosetta uses `dataset` with
 the original result-list index or a unique title; thumbnails are not
 renumbered away. Error messages list the alternatives.
+
+Check `info = HyperData.inspect(path)` and compare `info["stored_axes"]`,
+`info["effective_axes"]` and `info["axis_order"]`. A tagged py4DSTEM cube
+may already be transposed to `(Ry, Rx, Ky, Kx)`. Remove any duplicated manual
+transpose from older notebooks. A square pattern can hide this error:
+check a known asymmetric peak and a non-diagonal scan position.
 
 An unlabeled array does not establish physical y/x order. Confirm the stored
 layout before giving `axis_order`, whose entries list original axes in target

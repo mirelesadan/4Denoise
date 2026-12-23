@@ -36,16 +36,17 @@ weak four-spot, and diffuse-ring regions, a central Gaussian, and reproducible
 Poisson noise. Intensity scales and nm/mrad calibration are invented. These
 are teaching image features, not simulated scattering or verified phases.
 
-`HyperData.get_peaks(return_details=True)` returns nested `[Ry][Rx]` lists of
-`PeakDetectionResult`. Their integer `(n_peaks, 2)` coordinates are absolute
-`(y, x)` pixels; counts can vary. Refinement and integration return corresponding
-ragged lists. Correlation scores are not integrated intensities or confidence
-probabilities. Symmetry repair is disabled, so no assumed peaks are generated.
+Here `HyperData.get_peaks(..., return_scan=True)` returns a `PeakScanResult`.
+Its `coords[i, j]` contains integer `(n_peaks, 2)` positions in absolute
+`(Ky, Kx)` pixels. Counts can vary. Compare the
+[diagnostic maps](../guides/peaks-and-strain.md#inspect-a-scan-of-detections)
+with the overlays before refining spots. Symmetry repair is disabled. Raw
+window sums at integer detections can differ from sums at refined positions.
 
-The source API's `DiffractionSource.get_peaks()` instead returns a
-`PeakScanResult` or writes its own numeric peak file; these are distinct return
-contracts. Use the source workflow for bounded input processing or large
-collections instead of materializing every tutorial list.
+The default in-memory call returns lists, and `return_details=True` returns
+lists of individual `PeakDetectionResult` objects. The source API returns a
+`PeakScanResult` directly or writes its own numeric peak file. Use the latter
+for large collections instead of materializing all rows.
 
 ## Independent Measurements
 

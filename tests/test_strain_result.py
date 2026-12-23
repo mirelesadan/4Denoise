@@ -417,6 +417,23 @@ class StrainFrameTests(unittest.TestCase):
             self.assertEqual(result.output_frame, 'reciprocal')
             self.assertIsNone(result.rq_calibration)
 
+    def test_detector_strain_and_local_rotation_do_not_depend_on_peak_units(self):
+        calibration = fd.RQCalibration(37.5)
+        real = self.data.get_strains(**self.peak_options(calibration), output_frame='real')
+        for angle in (0, 37.5, 90):
+            px = self.data.get_strains(**self.peak_options(calibration, 'pixels'),
+                                       ang=angle, return_transform=True)
+            physical = self.data.get_strains(**self.peak_options(calibration, 'calibrated'),
+                                             ang=angle, return_transform=True)
+            for name in ('exx', 'eyy', 'exy', 'erot'):
+                np.testing.assert_allclose(getattr(px, name), getattr(physical, name), atol=1e-12)
+                if angle == 37.5:
+                    np.testing.assert_allclose(getattr(real, name), getattr(physical, name), atol=1e-12)
+            change = np.diag([-1., 1.])
+            np.testing.assert_allclose(physical.output_basis_matrix, px.output_basis_matrix @ change)
+            np.testing.assert_allclose(physical.diagnostics['transforms'],
+                                       change @ px.diagnostics['transforms'] @ change, atol=1e-12)
+
     def test_pixel_real_frame_matches_manual_rotation_without_reflection(self):
         options = self.peak_options(fd.RQCalibration(37.5))
         real = self.data.get_strains(**options, output_frame='real')

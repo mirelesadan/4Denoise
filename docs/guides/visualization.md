@@ -7,7 +7,8 @@ It needs no external acquisition or output from another notebook.
 `HyperData` holds the full scan. `get_dp(...)` returns a
 `ReciprocalSpace` view of one or more diffraction patterns, while
 `virtual_image(...)` returns a `RealSpace` image integrated through a
-virtual detector. The final two array axes are always the pattern axes.
+virtual detector. In a native scan, the final two axes are the detector
+axes, `(Ky, Kx)`. Check `axis_names` before working with unfolded data.
 For native or optional RosettaSciIO disk-backed inputs, use
 `HyperData.open(...)` and its `get_dp`/`virtual_image` methods instead.
 They return independent in-memory patterns/images with the same display
@@ -26,16 +27,29 @@ dp.show(
 )
 ```
 
-To show measured peak positions, pass `coords` in `(y, x)` pixel order:
+To show measured peak positions, pass `coords` in `(Ky, Kx)` pixel order:
 
 ```python
 dp.show(coords=reference_peaks, c="white", s=25)
 ```
 
 `mode="polar"` displays a circular radius/angle projection without changing
-the stored data. For an actual transformed array, use
+the stored data. For Cartesian diffraction patterns, the image, mask and
+markers share the stored beam center or the subpixel midpoint. Use
+`dp.show(mode="polar", center=(31.25, 45.5))` to override it in pixels;
+`center="midpoint"` ignores beam metadata. Stored polar data already have
+a defined center. For an actual transformed array, use
 `HyperData.to_polar(...)`; the returned object's metadata records the polar
 geometry, and `to_cartesian(...)` remaps it back by interpolation.
+
+For nearest-neighbor sampling, use `order=0`. Polar, Cartesian and rotation
+operations then read the selected pixels directly, including large integer
+counts. Other orders use floating point for integer input. Choose a
+`fill_value` for unsampled positions in either polar transform; it is applied
+**after** any `clip=True` floor on sampled values. An out-of-range fill
+such as `-1` for unsigned 16-bit counts widens the output dtype. For 64-bit
+integer input use an in-range integer fill or convert to float explicitly.
+The same fill-value rule applies to `block_direct_beam`.
 
 ## Aggregate Diffraction Patterns Without a Large Selected Copy
 
@@ -81,7 +95,12 @@ justified scan mask explicitly instead.
 ## Virtual Detectors
 
 Choose exactly one detector specification: an annulus, one or more disks,
-or a pixel mask. The detector's numeric inputs use `detector_units`.
+or a pixel mask. Radii and disk `centers` use `detector_units`. An annulus
+has a single optional `center` in **absolute detector pixels** regardless
+of the radius units, so the fitted beam can be reused without conversion.
+The default is the stored beam center or, if absent, the image midpoint.
+`center="midpoint"` forces the latter. Disks use `centers` (plural) and can
+be placed independently of that beam.
 
 ```python
 virtual = data.virtual_image(
@@ -89,6 +108,11 @@ virtual = data.virtual_image(
 )
 virtual.show(axes=False, cmap="magma")
 ```
+
+An annulus includes the inner edge and excludes the outer edge:
+`inner <= r < outer`. Adjacent rings can therefore share a boundary without
+counting its pixels twice. Use `include_outer=True` for an inclusive outer
+edge when reproducing earlier results. Circular disks include their rim.
 
 Use `plot_mask=True` to preview the detector over a mean diffraction
 pattern. `ring_color`, `ring_alpha`, `mask_cmap`, `mask_vmin`, and
@@ -116,8 +140,152 @@ overlapping disks count each pixel once, and complex amplitudes must first be
 converted to real-valued intensities by an appropriate physical procedure.
 
 Polar virtual detectors use saved radial/angular geometry, including wrapped
-`theta_range`; Cartesian disks are not valid on polar data. Source virtual
+`theta_range`. Cartesian disks are not valid on polar data. Source virtual
 images require a 4D scan, because a bare 3D stack has no 2D scan layout.
+
+```python
+polar = data.to_polar(output_shape=(64, 360), progress=False)
+sector = polar.virtual_image(
+    (10, 30), theta_range=(330, 30), detector_units="pixels",
+    polar_weighting="area", show=False,
+)
+```
+
+The default `polar_weighting="samples"` sums selected polar samples equally.
+It depends on the chosen sampling density. `"area"` weights each intersected
+cell by its area in **original Cartesian pixel squared** units, including
+partial radial and angular bins. A constant image then integrates to the
+covered sector area times the intensity. This is quadrature on the
+interpolated polar grid, not an exact recovery of discrete Cartesian counts.
+A boundary of zero area does not change this integral. For either weighting,
+set the center when converting to polar, not when integrating it.
+
+## Reuse a Detector for Clustering
+
+To cluster using the same band as the virtual image above:
+
+```python
+labels, details = data.get_clusters(
+    n_components=3, n_clusters=2, r_centerBeam=37, outer_ring=50,
+    detector_units="pixels", return_diagnostics=True,
+)
+same_band = data.virtual_image(mask=details["detector_mask"], show=False)
+```
+
+`details["detector_mask"]` is the candidate region, not the smaller set
+of features that can remain after variance filtering. The returned
+`details["center_px"]` records the center used for a radial selection.
+Unlike `virtual_image`, `get_clusters` defaults to pixels; specify units
+explicitly when comparing calibrated radii.
+
+**Updating older clustering workflows:** both methods now use the same
+`inner <= r < outer` rule. Earlier clustering used `inner < r <= outer`
+about the midpoint. To reproduce that exact choice on Cartesian data,
+pass a Boolean `detector_mask` built with the old inequalities and omit
+the two radii. `include_outer=True` alone changes only the outer edge.
+
+## Preview Beam Alignment
+
+Inspect several patterns before committing to a crop. For an isolated
+peak, try `method="com"`. For a known disk, use `method="disk"` with a
+filled disk, a `"negative_trench"` to emphasize the boundary, or a
+`"gaussian"` template for a smooth central spot. All fit distances below
+are detector pixels, even when the display is calibrated.
+
+```python
+settings = dict(
+    method="disk", template="negative_trench",
+    radius_range=(3, 9), radius_step=0.5, search_radius=6,
+)
+preview = data.preview_alignment(n_samples=25, **settings)
+preview.show(n=6, zoom=16, power=0.35)
+print(preview.radius_px, preview.output_shape, preview.retained_fraction)
+print(preview.diagnostics.radius_fit_position)
+```
+
+`n_samples` determines the number of patterns read; `n` controls how many
+examples are drawn. Check the reference and the search region against the
+actual beam. A best radius at an endpoint or centers near the search limit
+are reasons to review the bounds. A bright feature outside the fitted
+circle can be a missed beam **or** a Bragg spot. Do not decide from the
+brightest pixel or the correlation alone. To change the initial search
+location, pass `center=(ky, kx)` in absolute pixel indices.
+
+`power=0.35` makes weaker spots visible without changing the template fit.
+Pass both `vmin` and `vmax` (raw intensity limits) to compare brightness;
+otherwise each panel auto-scales. This display control also works on the
+crop inset of `fits.show()` and the patterns in `peaks.plot_examples()`.
+
+The preview applies no shift. Its sample may miss extreme positions, so
+the final crop can differ. By default a full run recomputes a requested
+reference reduction from all patterns. To use exactly the sample reference
+instead, include `radius_reference_dp=preview.diagnostics.reference_image`
+in the full call. Use this only after reviewing the sample.
+
+```python
+aligned, fits = data.alignment(**settings, return_diagnostics=True)
+fits.show()
+print("Accepted:", int(fits.accepted_mask.sum()))
+print("Missing:", int(fits.missing_mask.sum()))
+print("Near search limit:", int(fits.search_boundary_mask.sum()))
+print("Quadratic subpixel fits:", int(fits.quadratic_mask.sum()))
+```
+
+The template score measures the integer-pixel match. Subpixel localization
+is a separate decision: a high score does **not** guarantee a precise shift.
+For template matching, `refinement="auto"` uses a correlation-weighted
+centroid below a radius of 3 pixels and attempts a local quadratic fit
+otherwise. To compare a smooth, small beam against the default, try
+`refinement="quadratic"`; for a very small hard-edged disk, also try
+`refinement="centroid"`. Keep the same reference and sample for comparison.
+The policy applies to both reference and individual fits. If the quadratic
+fit is unstable, the centroid is used instead. `quadratic_mask` refers to
+successful quadratic fits in the initial per-pattern measurements only.
+COM alignment does not use this option or provide this mask.
+
+**Tied spots.** A symmetric beam can peak between detector pixels. The
+matcher combines tied estimates within one 2-by-2 neighborhood. If maxima
+tie farther apart, it prefers the spot nearest the search center, then
+the first in row-major order. Inspect `fits.ambiguous_mask` and
+`fits.reference_ambiguous` when this happens. These flags identify ties
+at numerical precision, not all close scores. They do not reject a fit.
+A whole scan can consistently track the wrong feature without any ties
+or outlier warnings. Always check the overlay on the original patterns.
+
+`displacement_px` is the **measured center minus the input reference**
+in (Ky, Kx) array order. Positive Ky means increasing row index; the
+image shift that compensates for it goes in the opposite direction.
+`residual_px` is measured again on the aligned output relative to its
+target. Neither quantity alone proves that the fitted spot was the beam.
+
+Flags are advisory by default. The position check compares distances to
+the scan median with a robust threshold. A true smooth deflection or
+sample change can produce a large offset. Only set `reject_outliers=True`
+after inspecting the pattern and the spatial distribution of the flags.
+`min_score` is a separate, active disk-correlation cutoff. Rejected fits
+do not determine the common crop or fitted statistics: their **patterns
+remain** in the output, shifted using the median accepted center. Missing
+fits are distinct and fall back to the reference. `accepted_mask` describes
+the initial decision. Use `valid_mask` to also exclude failed final refits;
+do not treat fallback positions as measurements. A preview has no refits.
+
+Both methods also work on an open file-backed source. In that case
+`alignment` takes a `destination` and returns a path instead of an
+in-memory array. Detailed diagnostics require space proportional to
+the number of patterns, not the whole detector tensor. See the
+[alignment tutorial](../tutorials/alignment-and-coordinate-transforms.md).
+
+## Rotate a Pattern Stack
+
+`data.rotate_dps(15, reshape=False)` rotates Cartesian patterns 15 degrees
+counterclockwise about the stored beam or subpixel midpoint. `reshape=False`
+retains the existing canvas and may clip corners; the default `True` allows
+an expanded canvas. Pass `center=(ky, kx)` in pixel coordinates to override
+the pivot. A full-circle polar grid instead uses a periodic angular shift,
+including fractional samples. Cropped sectors cannot wrap correctly.
+This rotates detector data, not the real-space scan or a strain map.
+
+
 See the [streaming tutorial](../getting-started/streaming.md) for an executable
 example and the [I/O guide](io-and-calibration.md#streamed-virtual-images)
 for budgets and return types.

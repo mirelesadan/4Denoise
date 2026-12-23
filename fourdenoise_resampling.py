@@ -9,10 +9,68 @@ from math import ceil, prod
 from numbers import Integral
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, map_coordinates
+from tqdm import tqdm
 
-from fourdenoise_geometry import _polar_grid
+from fourdenoise_geometry import _full_turn, _polar_grid
+from fourdenoise_intensity import _fill_dtype
 from fourdenoise_reductions import _working_memory_bytes
+
+
+def _interpolation_dtype(dtype, order, clip, fill_value):
+    """Check options even before a disk-backed reader probes its first tile."""
+    if isinstance(order, (bool, np.bool_)) or not isinstance(order, Integral) or not 0 <= order <= 5:
+        raise ValueError('order must be an integer from 0 to 5.')
+    if not isinstance(clip, (bool, np.bool_)):
+        raise ValueError('clip must be a boolean.')
+    work = np.dtype(dtype) if order == 0 else np.result_type(dtype, np.float32)
+    return _fill_dtype(work, fill_value)
+
+
+def _resample_patterns(array, coords, *, order, fill_value, clip, progress,
+                       description, outside=None, periodic=None):
+    """Apply one (Ky, Kx) sampling map to all patterns, never mixing scan axes.
+
+    With Cartesian input, out-of-bounds samples are filled. For polar input
+    the caller provides the radial/sector support mask and specifies whether
+    the angular axis wraps. Nearest indexing avoids SciPy's float64 conversion
+    of raw counters and supports float16, including on noncontiguous arrays.
+    """
+    dtype = _interpolation_dtype(array.dtype, order, clip, fill_value)
+    ny, nx = array.shape[-2:]
+    y, x = coords
+    if outside is None:
+        outside = (y < 0) | (y > ny - 1) | (x < 0) | (x > nx - 1)
+    output = np.empty(array.shape[:-2] + y.shape, dtype=dtype)
+    if order == 0:
+        iy = np.floor(np.clip(y, 0, ny - 1) + 0.5).astype(np.intp)
+        ix = np.floor((x % nx if periodic else np.clip(x, 0, nx - 1)) + 0.5).astype(np.intp)
+        if periodic:
+            ix %= nx
+    elif periodic is not None:
+        # Only theta is periodic. Extend angular columns for the spline,
+        # never wrap radius from the outer edge into the direct beam.
+        pad = int(order) + 1
+        coords = np.stack((y, x + pad))
+    indices = np.ndindex(array.shape[:-2])
+    if progress:
+        indices = tqdm(indices, total=prod(array.shape[:-2]), desc=description)
+    for index in indices:
+        frame = array[index]
+        target = output[index]
+        if order == 0:
+            target[:] = frame[iy, ix]
+        else:
+            frame = frame.astype(dtype, copy=False)
+            if periodic is not None:
+                frame = np.pad(frame, ((0, 0), (pad, pad)), mode='wrap' if periodic else 'edge')
+            map_coordinates(frame, coords, output=target, order=int(order),
+                            mode='constant' if periodic is None else 'nearest',
+                            prefilter=order > 1)
+        if clip:
+            np.maximum(target, dtype.type(1), out=target)
+        target[outside] = fill_value
+    return output
 
 
 def _normalize_resize_shape(shape, ndim, label='shape'):
@@ -76,7 +134,7 @@ def _resize_plan(shape, dtype, output_shape, axes, method='area', *,
     polar = polar_metadata is not None and axes == (len(shape) - 2, len(shape) - 1)
     if polar:
         _, _, theta, _, _, _ = _polar_grid(polar_metadata, shape[-2:])
-        if method != 'area' and np.isclose(theta[1] - theta[0], 360):
+        if method != 'area' and _full_turn(theta):
             periodic.add(axes[-1])
     scales = {a: shape[a] / output_shape[a] for a in axes}
     sigma = {a: max(0.0, (scales[a] - 1) / 2) if method == 'linear' else 0.0 for a in axes}

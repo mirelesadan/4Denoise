@@ -22,9 +22,15 @@ import unittest
 # Keep this list in sync with tool.setuptools.py-modules in pyproject.toml.
 MODULE_NAMES = (
     "fourdenoise",
+    "fourdenoise_axes",
+    "fourdenoise_alignment",
+    "fourdenoise_braggness",
     "fourdenoise_denoising",
+    "fourdenoise_diagnostics",
     "fourdenoise_views",
     "fourdenoise_geometry",
+    "fourdenoise_history",
+    "fourdenoise_intensity",
     "fourdenoise_metadata",
     "fourdenoise_rq",
     "fourdenoise_reductions",

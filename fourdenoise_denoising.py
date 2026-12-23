@@ -3621,7 +3621,29 @@ class _DenoiseEngine:
         self._validate_call(method_name, method, target_data, kwargs)
         return method(target_data, **kwargs)
 
-    def _apply_to_slices(self, method_name, domain, kwargs):
+    @staticmethod
+    def validate_pattern_filter(method, domain, kwargs):
+        """Allow only filters with a single, independent 2D image result."""
+        if domain != 'reciprocal':
+            raise ValueError("Streamed denoising requires domain='reciprocal' (independent 2D patterns).")
+        contract = _DENOISING_METHOD_CONTRACTS.get(method) if isinstance(method, str) else None
+        families = {'image filter', 'frequency filter', 'tensor filter'}
+        if contract is None or 2 not in contract.input_ndim or contract.family not in families:
+            raise ValueError(
+                f"'{method}' is not a supported independent 2D filter. "
+                "Use HyperData.denoise for volume or tensor methods."
+            )
+        forbidden = {'axes', 'unfold_domain', 'unfold_method', 'convergence_plot',
+                     'return_decomposition', 'return_errors'} & kwargs.keys()
+        if forbidden:
+            raise ValueError('Streamed per-pattern denoising does not support: '
+                             + ', '.join(sorted(forbidden)))
+        try:
+            inspect.signature(getattr(_DenoisingMethods, method)).bind(None, None, **kwargs)
+        except TypeError as exc:
+            raise TypeError(f"Invalid arguments for denoising method '{method}': {exc}") from exc
+
+    def _apply_to_slices(self, method_name, domain, kwargs, *, progress=True):
         """Apply a 2D method to 4D slices without truncating its output dtype."""
         if kwargs.get('return_decomposition', False):
             raise ValueError(
@@ -3672,7 +3694,9 @@ class _DenoiseEngine:
 
         indices = np.ndindex(index_shape)
         next(indices)
-        for index in tqdm(indices, total=prod(index_shape) - 1, desc=description):
+        if progress:
+            indices = tqdm(indices, total=prod(index_shape) - 1, desc=description)
+        for index in indices:
             values = self.require_reconstruction(
                 method(get_slice(index), **kwargs), expected_shape,
                 method=method_name, context='slice-wise 4D denoising',

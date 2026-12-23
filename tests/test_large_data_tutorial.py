@@ -90,7 +90,7 @@ class LargeDataTutorialTests(unittest.TestCase):
         self.assertEqual(metadata['real_units'], 'nm')
         np.testing.assert_allclose(metadata['real_conv_factor'], (4, 6))
         np.testing.assert_allclose(namespace['transform_center_px'], (15.4, 16.1))
-        self.assertEqual(namespace['center_source'], 'current beam center_px metadata')
+        self.assertEqual(namespace['center_source'], 'center_px')
         self.assertTrue(namespace['source'].closed)
 
     def test_explicit_generic_file_calibration_does_not_change_input_file(self):
@@ -170,7 +170,8 @@ class LargeDataTutorialTests(unittest.TestCase):
                 self.run_cell(namespace, 't07-peak-file')
                 self.run_cell(namespace, 't07-selective-peaks')
         np.testing.assert_array_equal(namespace['processed_mask'], mask)
-        self.assertEqual(namespace['peak_counts'][0, 0], 0)
+        self.assertTrue(np.isnan(namespace['maps'].observed_counts[0, 0]))
+        self.assertTrue(np.isfinite(namespace['maps'].observed_counts[mask]).all())
         self.assertGreater(len(namespace['selected_coords']), 0)
         self.assertEqual(namespace['selected_intensities'].shape, (len(namespace['selected_coords']),))
         with h5py.File(namespace['peak_path'], 'r') as file:

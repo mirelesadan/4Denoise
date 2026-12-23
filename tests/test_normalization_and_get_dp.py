@@ -86,6 +86,19 @@ class NormalizationTests(unittest.TestCase):
         result = fd.HyperData(source).standardize().array
         np.testing.assert_allclose(result.std(), 1, atol=1e-6)
 
+    def test_extreme_finite_doubles_use_independent_scales(self):
+        base = np.array([[-1., 1.], [0., 0.]])
+        values = np.stack([base * np.finfo(float).max, base * np.nextafter(0., 1.),
+                           np.zeros_like(base), base])
+        with np.errstate(all='raise'):
+            normalized = fd.HyperData(values).normalize('local').array
+            standardized = fd.HyperData(values).standardize('local').array
+        for index in (0, 1, 3):
+            np.testing.assert_allclose(normalized[index], (base + 1) / 2)
+            np.testing.assert_allclose(standardized[index], base * np.sqrt(2))
+        np.testing.assert_array_equal(normalized[2], 0)
+        np.testing.assert_array_equal(standardized[2], 0)
+
     def test_defaults_are_unchanged(self):
         data = fd.HyperData(np.arange(24, dtype=float).reshape(2, 3, 4))
         np.testing.assert_array_equal(

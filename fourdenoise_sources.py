@@ -14,23 +14,33 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+from fourdenoise_axes import (
+    _OrderedArray, _axis_names, _axis_permutation, _require_pattern_axes, _unfolded_axis_names,
+)
 
 from fourdenoise_geometry import (
-    _center_beam_metadata_from_pixels, _normalize_real_origin, _real_spacing_pair,
-    _polar_grid, _polar_spec,
+    _beam_center_pixels, _recalibrated_beam, _recalibrated_origin, _real_spacing_pair,
+    _polar_grid, _polar_spec, _rotation_plan,
 )
 from fourdenoise_io import (
     _HYPERDATA_HDF5_FORMAT, _checked_hyperdata_format_version,
     _decode_hdf5_value, _migrate_hyperdata_metadata, _read_hdf5_value,
-    _select_hdf5_dataset,
+    _select_hdf5_dataset, _hdf5_layout, _is_native_emd, _raw_layout, _mat_layout,
 )
+from fourdenoise_metadata import _load_acquisition_metadata, _validate_acquisition_shape
+from fourdenoise_history import _history_calibration, _history_copy, _initial_history, _record
 from fourdenoise_reductions import (
-    _diffraction_shape, _get_dp_array, _working_memory_bytes,
+    _block_lengths, _diffraction_shape, _fast_scan_axis, _get_dp_array,
+    _source_chunk_slices, _working_memory_bytes,
 )
 from fourdenoise_traversals import _clone_unfold_metadata
 from fourdenoise_detectors import _virtual_image
-from fourdenoise_resampling import _normalize_resize_shape
-from fourdenoise_streaming import _stream_resize, _stream_transform
+from fourdenoise_braggness import _get_braggness
+from fourdenoise_resampling import _interpolation_dtype, _normalize_resize_shape
+from fourdenoise_intensity import _clip_mask
+from fourdenoise_streaming import (
+    _stream_alignment, _stream_intensity, _stream_resize, _stream_transform,
+)
 from fourdenoise_peaks import _get_source_peaks, _validate_peak_options
 
 
@@ -54,9 +64,9 @@ def _source_metadata(metadata, overrides, hyperdata_type, pattern_shape):
             result[unit_key], result[scale_key] = hyperdata_type._validate_scale(
                 units, scale, domain,
             )
-    origin = overrides.get('real_origin')
-    result['real_origin'] = _normalize_real_origin(
-        result.get('real_origin', (0.0, 0.0)) if origin is None else origin,
+    result['real_origin'] = _recalibrated_origin(
+        metadata.get('real_origin', (0.0, 0.0)), metadata.get('real_units'),
+        result.get('real_units'), overrides.get('real_origin'),
     )
     if result.get('polar_metadata') is not None and result.get('cepstral_metadata') is not None:
         raise ValueError('Cepstral and polar coordinate metadata cannot be combined.')
@@ -70,28 +80,85 @@ def _source_metadata(metadata, overrides, hyperdata_type, pattern_shape):
                 'Reciprocal calibration overrides require Cartesian diffraction axes; '
                 'omit them for saved polar/cepstral data so its coordinate metadata remains valid.'
             )
-        beam = result.get('center_beam_metadata')
-        if beam is not None:
-            if not isinstance(beam, dict) or not {'center_px', 'radius_px'} <= beam.keys():
-                raise ValueError('A beam calibration override requires center_px and radius_px metadata.')
-            if tuple(beam.get('shape', pattern_shape)) != tuple(pattern_shape):
-                raise ValueError('Cannot override calibration with stale beam metadata.')
-            beam.update(_center_beam_metadata_from_pixels(
-                beam['radius_px'], beam['center_px'], pattern_shape,
-                units=result['reciprocal_units'], conv_factor=result['reciprocal_conv_factor'],
-            ))
+        if result.get('center_beam_metadata') is not None:
+            result['center_beam_metadata'] = _recalibrated_beam(
+                result['center_beam_metadata'], pattern_shape, metadata.get('reciprocal_conv_factor'),
+                result['reciprocal_units'], result['reciprocal_conv_factor'],
+            )
     return result
 
 
-def _interpolation_options(order, clip):
-    """Reject invalid interpolation options before reading a probe pattern."""
-    if isinstance(order, (bool, np.bool_)) or not isinstance(order, Integral) or not 0 <= order <= 5:
-        raise ValueError('order must be an integer from 0 to 5.')
-    if not isinstance(clip, (bool, np.bool_)):
-        raise ValueError('clip must be a boolean.')
+def _source_header(path, backend, array, metadata, overrides, dataset_path=None, *,
+                   stored_shape=None, saved=False, unfold=None, matlab_class=None):
+    """Build a detached header. Historical file axes never relabel a processed save."""
+    shape, dtype = tuple(array.shape), np.dtype(array.dtype)
+    acquired = metadata.get('acquisition_metadata') or {}
+    polar = metadata.get('polar_metadata')
+    cepstral = metadata.get('cepstral_metadata')
+    axes = (_unfolded_axis_names(unfold, len(shape)) if unfold is not None else
+            _axis_names(len(shape), polar=polar is not None, cepstral=cepstral is not None))
+    center = source = None
+    if polar is not None:
+        center = polar.get('cartesian_center', polar.get('center'))
+        source = 'polar Cartesian origin'
+    elif axes and axes[-2:] == ('Ky', 'Kx'):
+        center, source = _beam_center_pixels(
+            shape[-2:], metadata.get('center_beam_metadata'), metadata.get('reciprocal_conv_factor'),
+        )
+    formats = {'hdf5': 'HDF5', 'numpy': 'NumPy', 'raw': 'raw',
+               'rosetta': 'RosettaSciIO', 'mat': 'MATLAB'}
+    if saved:
+        file_format = '4Denoise'
+    elif path.suffix.lower() == '.mat' and backend == 'hdf5':
+        file_format = 'MATLAB v7.3'
+    else:
+        file_format = acquired.get('format', formats[backend])
+    provenance = {}
+    for domain in ('real', 'reciprocal'):
+        if overrides.get(f'{domain}_conv_factor') is not None:
+            provenance[domain] = 'explicit'
+        elif metadata.get(f'{domain}_conv_factor') is None:
+            provenance[domain] = 'uncalibrated'
+        elif saved:
+            provenance[domain] = 'saved'
+        else:
+            provenance[domain] = acquired.get('calibration_sources', {}).get(domain, backend)
+    storage = acquired if not saved else {}
+    default_order = tuple(range(len(shape)))
+    report = dict(
+        filename=str(path.resolve()), format=file_format, backend=backend,
+        dataset_path=dataset_path, shape=shape, dtype=str(dtype), nbytes=prod(shape) * dtype.itemsize,
+        lazy_supported=(backend != 'mat' and len(shape) in (3, 4) and min(shape) > 0
+                        and dtype.kind in 'biufc'),
+        stored_shape=tuple(stored_shape or storage.get('source_shape', shape)),
+        stored_axes=axes if saved else storage.get('axis_names'),
+        effective_axes=axes, axis_order=storage.get('axis_order', default_order),
+        axis_order_source=storage.get('axis_order_source', 'saved' if saved else 'assumed storage order'),
+        real_units=metadata.get('real_units'), real_conv_factor=metadata.get('real_conv_factor'),
+        real_origin=metadata['real_origin'], reciprocal_units=metadata.get('reciprocal_units'),
+        reciprocal_conv_factor=metadata.get('reciprocal_conv_factor'),
+        calibration_sources=provenance, calibration_notes=acquired.get('calibration_notes', []),
+        center_px=center, center_source=source, rq_calibration=metadata.get('rq_calibration'),
+        has_unfold_metadata=unfold is not None, reader_chunk_nbytes=getattr(array, 'reader_chunk_nbytes', 0),
+    )
+    if matlab_class:
+        report.update(matlab_class=matlab_class, nbytes_is_estimate=True)
+    if polar is not None:
+        report['polar_metadata'] = polar
+    if cepstral is not None:
+        report['cepstral_metadata'] = cepstral
+    if metadata.get('center_beam_metadata'):
+        report['beam_radius_px'] = metadata['center_beam_metadata'].get('radius_px')
+    if acquired:
+        report['acquisition'] = {k: acquired[k] for k in (
+            'format', 'source_path', 'dataset_path', 'source_shape', 'axis_names', 'axis_order',
+            'scan_rotation_deg', 'convergence_semiangle_mrad', 'reader', 'reader_version',
+            'real_axis_steps', 'real_axis_offsets', 'reciprocal_axis_steps', 'reciprocal_axis_offsets',
+        ) if k in acquired}
+    return deepcopy(report)
 
 
-def _chunk_lengths(shape, chunk_shape, dtype, working_memory_mb):
+def _chunk_lengths(shape, chunk_shape, dtype, working_memory_mb, *, fast_axis=None):
     """Bound requested scan chunks by two explicit read/copy buffers."""
     n_scan_axes = len(shape) - 2
     if isinstance(chunk_shape, Integral) and not isinstance(chunk_shape, (bool, np.bool_)):
@@ -114,6 +181,8 @@ def _chunk_lengths(shape, chunk_shape, dtype, working_memory_mb):
             'working_memory_mb is too small for one pattern and its copy; '
             f'need at least {2 * pattern_bytes} bytes.'
         )
+    if fast_axis is not None:
+        return _block_lengths(shape, max_patterns, lengths, fast_axis)
     lengths = [min(int(length), size) for length, size in zip(lengths, shape[:-2])]
     # Preserve rectangular blocks, reducing the largest requested axis first.
     while prod(lengths) > max_patterns:
@@ -121,17 +190,6 @@ def _chunk_lengths(shape, chunk_shape, dtype, working_memory_mb):
         other_size = prod(lengths[:axis] + lengths[axis + 1:])
         lengths[axis] = max(1, min(lengths[axis] - 1, max_patterns // other_size))
     return tuple(lengths)
-
-
-def _source_chunk_slices(shape, lengths):
-    """Yield basic scan slices without selecting or reshaping source pixels."""
-    scan_shape = shape[:-2]
-    grid = tuple((size + length - 1) // length for size, length in zip(scan_shape, lengths))
-    for index in np.ndindex(*grid):
-        yield tuple(
-            slice(i * length, min((i + 1) * length, size))
-            for i, length, size in zip(index, lengths, scan_shape)
-        )
 
 
 class DiffractionSource:
@@ -162,7 +220,8 @@ class DiffractionSource:
 
     def __init__(self, dataset, hyperdata_type, reciprocal_type, *, metadata=None,
                  backend, filename, dataset_path=None, close_callback,
-                 unfold_loader=None, real_type=None):
+                 unfold_loader=None, real_type=None, unfold_axes=None, saved_history=None,
+                 load_overrides=None, load_settings=None):
         self._shape = _diffraction_shape(dataset)
         self._dtype = np.dtype(dataset.dtype)
         self._dataset = dataset
@@ -170,12 +229,27 @@ class DiffractionSource:
         self._reciprocal_type = reciprocal_type
         self._real_type = real_type
         self._metadata = deepcopy(metadata or {})
+        calibration = _history_calibration(self._metadata)
+        history_backend = backend
+        if load_overrides is not None:
+            history_backend = '4denoise'
+        elif backend == 'hdf5' and Path(filename).suffix.lower() == '.mat':
+            history_backend = 'mat'
+        self._history = _initial_history(
+            self._shape, self._dtype, saved=saved_history,
+            backend=history_backend,
+            parameters=dict(calibration, **(load_settings or {})),
+            acquisition=self._metadata.get('acquisition_metadata') if load_overrides is None else None,
+        )
+        if load_overrides and any(v is not None for v in load_overrides.values()):
+            self._history = _record(self._history, 'override_calibration', calibration, self._shape, self._dtype)
         self._backend = backend
         self._filename = str(Path(filename).resolve())
         self._dataset_path = dataset_path
         self._close_callback = close_callback
         self._unfold_loader = unfold_loader
         self._has_unfold_metadata = unfold_loader is not None
+        self._unfold_axes = unfold_axes
         self._closed = False
 
     @property
@@ -187,6 +261,14 @@ class DiffractionSource:
     def ndim(self):
         """Number of array axes: three for a stack, four for a scan."""
         return len(self.shape)
+
+    @property
+    def axis_names(self):
+        """Names in analysis order, not the underlying storage order."""
+        if self.has_unfold_metadata:
+            return self._unfold_axes
+        return _axis_names(self.ndim, polar=self._metadata.get('polar_metadata') is not None,
+                           cepstral=self._metadata.get('cepstral_metadata') is not None)
 
     @property
     def dtype(self):
@@ -249,6 +331,15 @@ class DiffractionSource:
     def metadata(self):
         """Independent metadata copy, excluding deferred unfolding payloads."""
         return deepcopy(self._metadata)
+
+    def history(self, *, print_info=False):
+        """Return a copy of processing steps without reading diffraction pixels.
+
+        The optional printed summary matches HyperData.history. Saving a
+        streamed result appends one full operation in the output, not one
+        event per block. Opening a file never changes its history.
+        """
+        return _history_copy(self._history, print_info)
 
     @property
     def real_units(self):
@@ -325,6 +416,7 @@ class DiffractionSource:
         owns its data, so edits never change the source file.
         """
         self._require_open()
+        _require_pattern_axes(self.axis_names, 'get_dp')
         effective_memory = self._reader_working_memory(working_memory_mb)
         selected_operation = y if isinstance(y, str) and x is None and operation is None else operation
         if selected_operation == 'random':
@@ -344,6 +436,7 @@ class DiffractionSource:
         )
 
     def virtual_image(self, annulus=None, *, radius=None, centers=None,
+                      center=None, include_outer=False, polar_weighting='samples',
                       mask=None, theta_range=None, detector_units='auto',
                       axis_units='auto', vmin=None, vmax=None, grid=True,
                       num_div=10, plot_mask=False, grid_color='black', axes=True,
@@ -354,7 +447,11 @@ class DiffractionSource:
                       show=True, working_memory_mb=None):
         """Integrate a virtual detector without loading the complete 4D scan.
 
-        Detector definitions, inclusive boundaries, units and display options
+        By default a Cartesian annulus uses the stored beam, then the midpoint.
+        Use a pixel pair or ``center='midpoint'`` to override it. Annuli use
+        ``inner <= r < outer`` unless ``include_outer=True``. On polar data
+        ``polar_weighting='area'`` integrates cell area instead of samples.
+        Detector definitions, units and display options
         are the same as :meth:`fourdenoise.HyperData.virtual_image`: specify exactly one
         of ``annulus=(inner, outer)``, ``radius`` with ``centers``, or a real
         Boolean/signed/fractional detector ``mask``. Overlapping disks count
@@ -394,15 +491,18 @@ class DiffractionSource:
         >>> image.show()
         """
         self._require_open()
+        _require_pattern_axes(self.axis_names, 'virtual_image')
         if self._real_type is None:
             raise RuntimeError('Obtain virtual-image sources through HyperData.open().')
         geometry = {
             key: self._metadata.get(key) for key in (
                 'reciprocal_units', 'reciprocal_conv_factor', 'polar_metadata',
+                'center_beam_metadata', 'cepstral_metadata',
             )
         }
         return _virtual_image(
             self._dataset, annulus, radius=radius, centers=centers, mask=mask,
+            center=center, include_outer=include_outer, polar_weighting=polar_weighting,
             theta_range=theta_range, detector_units=detector_units,
             axis_units=axis_units, vmin=vmin, vmax=vmax, grid=grid,
             num_div=num_div, plot_mask=plot_mask, grid_color=grid_color,
@@ -429,6 +529,28 @@ class DiffractionSource:
                 self._hyperdata_type,
                 polar_metadata=self._metadata.get('polar_metadata'),
             ),
+        )
+
+    def get_braggness(self, annulus=(18.0, 50.0), *, center=None, sigma=2.0,
+                      top_pixels=50, denominator_floor=1.0, scan_mask=None,
+                      nonfinite='raise', progress=False, include_outer=False,
+                      working_memory_mb=None):
+        """Return Bragg contrast and validity maps without loading the dataset.
+
+        Geometry, units (detector pixels) and nonfinite handling are identical
+        to :meth:`fourdenoise.HyperData.get_braggness`. The optional Boolean
+        ``scan_mask`` selects scan positions, not detector pixels. False entries
+        are not requested from the reader. ``working_memory_mb`` bounds managed
+        temporary arrays, excluding the returned maps and library caches.
+        """
+        self._require_open()
+        _require_pattern_axes(self.axis_names, 'get_braggness')
+        return _get_braggness(
+            self._dataset, self._metadata, self._hyperdata_type._braggness_result_type, annulus,
+            center=center, sigma=sigma, top_pixels=top_pixels,
+            denominator_floor=denominator_floor, scan_mask=scan_mask,
+            nonfinite=nonfinite, progress=progress, include_outer=include_outer,
+            working_memory_mb=self._reader_working_memory(working_memory_mb),
         )
 
     def get_peaks(self, radius, min_distance, trench_width=1.0, kernel_amp=1.0,
@@ -491,7 +613,9 @@ class DiffractionSource:
             Symmetry options can require a substantially larger budget.
         chunk_size : int or None
             Maximum patterns per read, additionally limited by the budget.
-            4D reads stay within one scan row; the complete source is not flattened.
+            Rectangular blocks follow the fastest stored scan direction;
+            the complete source is not flattened. For file output the
+            scan index buffer holds at most 256 pattern locations per block.
         destination : path or None
             Incremental numeric peak-file output. Atomic publication is default;
             overwrite=True permits replacement, atomic=False permits a partial
@@ -508,6 +632,7 @@ class DiffractionSource:
         >>> positions = peaks.coords[0, 0]
         """
         self._require_open()
+        _require_pattern_axes(self.axis_names, 'get_peaks')
         options = _validate_peak_options(
             radius, min_distance, trench_width, kernel_amp, trench_amp,
             threshold_abs, threshold_rel, r_range, n_fold, sym_mode,
@@ -521,6 +646,213 @@ class DiffractionSource:
             destination=destination, overwrite=overwrite, atomic=atomic, progress=progress,
         )
 
+    def preview_alignment(self, *, n_samples=25, working_memory_mb=None, **alignment_options):
+        """Fit a spatial sample of up to ``n_samples`` patterns without a full read.
+
+        Returns an AlignmentPreview, usable after closing the file. Options
+        match HyperData.preview_alignment. A sampled reference and crop are
+        estimates: inspect the full alignment's diagnostics before analysis.
+        The MiB budget includes the retained patterns and one reader chunk.
+        """
+        from fourdenoise_alignment import _preview_alignment
+
+        self._require_open()
+        _require_pattern_axes(self.axis_names, 'preview_alignment')
+        return _preview_alignment(
+            self._dataset, self._metadata, n_samples=n_samples,
+            working_memory_mb=self._reader_working_memory(working_memory_mb), **alignment_options,
+        )
+
+    def alignment(self, r_center=5, iterations=1, center=None, method='com',
+                  search_radius=None, enforce_square=False, fit_radius=False,
+                  radius_range=None, radius_step=1, radius_operation='mean',
+                  radius_reference_dp=None, template='disk', trench_width=1.0,
+                  kernel_amp=1.0, trench_amp=-0.5, gaussian_sigma=None, *,
+                  destination, working_memory_mb=None, chunk_shape=None,
+                  compression='gzip', compression_opts=4, overwrite=False,
+                  atomic=True, progress=True, return_diagnostics=False,
+                  reject_outliers=False, outlier_sigma=5.0, min_score=None, refinement='auto'):
+        """Align the full scan or stack into a saved file and return its path.
+
+        The alignment arguments match :meth:`fourdenoise.HyperData.alignment`.
+        By default center-of-mass alignment reads each pattern once. Disk alignment
+        measures one common output crop across the scan, then reads the scan
+        again to apply all shifts. If two center coordinates per scan position
+        do not fit in the workspace, they are recomputed on the second pass.
+        Additional iterations refine the patterns while their block is in RAM.
+
+        Radius fitting uses one supplied ``radius_reference_dp`` or one
+        extra pass for the scan-wide mean, min, max or standard deviation.
+        The saved beam statistics include all valid patterns, not just the
+        first block. Output controls follow :meth:`to_polar`.
+
+        ``return_diagnostics=True`` returns ``(path, diagnostics)``. This
+        option, ``reject_outliers=True`` or ``min_score`` reserves scan-wide
+        fit arrays in the workspace and adds a measurement pass for COM.
+        Screening is independent of block boundaries. The diagnostic arrays
+        are returned in memory; only aggregate beam statistics are saved.
+        """
+        from fourdenoise_alignment import _Alignment
+
+        self._require_open()
+        _require_pattern_axes(self.axis_names, 'alignment')
+        plan = _Alignment(
+            self.shape, self.dtype, self._metadata,
+            r_center=r_center, iterations=iterations, center=center, method=method,
+            search_radius=search_radius, enforce_square=enforce_square,
+            fit_radius=fit_radius, radius_range=radius_range, radius_step=radius_step,
+            radius_operation=radius_operation, radius_reference_dp=radius_reference_dp,
+            template=template, trench_width=trench_width, kernel_amp=kernel_amp,
+            trench_amp=trench_amp, gaussian_sigma=gaussian_sigma,
+            return_diagnostics=return_diagnostics, reject_outliers=reject_outliers,
+            outlier_sigma=outlier_sigma, min_score=min_score, refinement=refinement,
+        )
+        return _stream_alignment(
+            self, destination, plan, working_memory_mb=working_memory_mb,
+            chunk_shape=chunk_shape, compression=compression, compression_opts=compression_opts,
+            overwrite=overwrite, atomic=atomic, progress=progress,
+        )
+
+    def clip(self, a_min=1, a_max=None, mask=None, *, destination,
+             working_memory_mb=None, chunk_shape=None, compression='gzip',
+             compression_opts=4, overwrite=False, atomic=True, progress=True):
+        """Clip selected values directly to a saved dataset and return its path.
+
+        A Boolean mask may select scan positions, detector pixels or full-array
+        entries. As with :meth:`fourdenoise.HyperData.clip`, disambiguate
+        equal scan/detector shapes with singleton axes. The caller's mask is
+        outside the workspace budget; broadcasting it does not copy data.
+        Output controls follow :meth:`to_polar`. Saved unfolding data is
+        copied unchanged, not loaded into RAM.
+        """
+        self._require_open()
+        selected = None if mask is None else _clip_mask(self.shape, mask)
+
+        def clip_block(block, slices):
+            return block.clip(a_min, a_max, mask=None if selected is None else selected[slices])
+
+        return _stream_transform(
+            self, destination, transform=clip_block, indexed=True, preserve_unfold=True,
+            history_step=('clip', dict(a_min=a_min, a_max=a_max, mask=mask)),
+            output_pattern_shape=self.pattern_shape, working_memory_mb=working_memory_mb,
+            chunk_shape=chunk_shape, compression=compression, compression_opts=compression_opts,
+            overwrite=overwrite, atomic=atomic, progress=progress,
+        )
+
+    def normalize(self, method='global', *, destination, working_memory_mb=None,
+                  chunk_shape=None, compression='gzip', compression_opts=4,
+                  overwrite=False, atomic=True, progress=True):
+        """Save intensities scaled to [0, 1] and return the path.
+
+        ``'global'`` makes a first pass for a single minimum and maximum
+        over the whole scan. ``'local'`` scales the final two axes of each
+        pattern independently in one pass. Constants become zeros. Real finite
+        input is required. Output controls follow :meth:`to_polar`.
+        """
+        return _stream_intensity(
+            self, destination, 'normalize', method, working_memory_mb=working_memory_mb,
+            chunk_shape=chunk_shape, compression=compression, compression_opts=compression_opts,
+            overwrite=overwrite, atomic=atomic, progress=progress,
+        )
+
+    def standardize(self, method='local', *, destination, working_memory_mb=None,
+                    chunk_shape=None, compression='gzip', compression_opts=4,
+                    overwrite=False, atomic=True, progress=True):
+        """Save zero-mean, unit-population-variance values and return the path.
+
+        ``'local'`` works pattern by pattern on the last two axes.
+        ``'global'`` pools the entire scan's moments in one pass before
+        writing in a second pass. Constant patterns (or a constant global
+        dataset) become zeros. Output controls follow :meth:`to_polar`.
+        """
+        return _stream_intensity(
+            self, destination, 'standardize', method, working_memory_mb=working_memory_mb,
+            chunk_shape=chunk_shape, compression=compression, compression_opts=compression_opts,
+            overwrite=overwrite, atomic=atomic, progress=progress,
+        )
+
+    def block_direct_beam(self, radius=None, center=None, beam_units='auto', fill_value=1,
+                          *, destination, working_memory_mb=None, chunk_shape=None,
+                          compression='gzip', compression_opts=4, overwrite=False,
+                          atomic=True, progress=True):
+        """Mask the direct beam in every Cartesian pattern and return a saved path.
+
+        Defaults to alignment radius and center when present. Explicit radius
+        and center use ``beam_units``, as for HyperData.block_direct_beam.
+        Use ``beam_units='pixels'`` for absolute (Ky, Kx) pixels or
+        ``center='midpoint'`` to ignore a stored position. Output controls
+        follow :meth:`to_polar`.
+        """
+        self._require_open()
+        _require_pattern_axes(self.axis_names, 'block_direct_beam')
+        return _stream_transform(
+            self, destination, transform=lambda block: block.block_direct_beam(
+                radius, center, beam_units, fill_value,
+            ), output_pattern_shape=self.pattern_shape, preserve_unfold=True,
+            working_memory_mb=working_memory_mb, chunk_shape=chunk_shape, compression=compression,
+            compression_opts=compression_opts, overwrite=overwrite, atomic=atomic, progress=progress,
+        )
+
+    def rotate_dps(self, angle, units='deg', order=3, *, center=None, reshape=True,
+                   destination, working_memory_mb=None, chunk_shape=None,
+                   compression='gzip', compression_opts=4, overwrite=False,
+                   atomic=True, progress=True):
+        """Rotate Cartesian or full-circle polar patterns and return the saved path.
+
+        Uses the same pivot, angle convention and interpolation as
+        HyperData.rotate_dps. Set ``reshape=False`` for a fixed Cartesian
+        canvas. A geometric transformation invalidates unfolding undo data.
+        Output controls follow :meth:`to_polar`.
+        """
+        self._require_open()
+        _require_pattern_axes(self.axis_names, 'rotate_dps')
+        _, shape, _, _ = _rotation_plan(
+            self.pattern_shape, self._metadata, angle, units, order, center, reshape,
+        )
+        return _stream_transform(
+            self, destination, transform=lambda block: block.rotate_dps(
+                angle, units, order, center=center, reshape=reshape, progress=False,
+            ), output_pattern_shape=shape, working_memory_mb=working_memory_mb,
+            chunk_shape=chunk_shape, compression=compression, compression_opts=compression_opts,
+            overwrite=overwrite, atomic=atomic, progress=progress,
+        )
+
+    def denoise(self, method, domain='reciprocal', *, destination,
+                working_memory_mb=None, chunk_shape=None, compression='gzip',
+                compression_opts=4, overwrite=False, atomic=True, progress=True, **kwargs):
+        """Filter independent 2D patterns in a 3D stack or 4D scan and save the result.
+
+        Accepts the image, frequency and tensor filters supporting single
+        2D images, e.g. ``'median'``, ``'gaussian'`` or ``'total_variation'``.
+        Filter options apply to each (Ky, Kx) pattern, never to the stack
+        axis, including on a 3D source. Only ``domain='reciprocal'`` is
+        supported. Scan-wide, volume, unfolded and factorization methods
+        require HyperData.denoise instead. Returns a saved path.
+
+        Output controls follow :meth:`to_polar`. The memory budget limits
+        managed scan buffers, not third-party filter workspaces; for example,
+        large median footprints or BM3D can need substantial additional RAM.
+        """
+        from fourdenoise_denoising import _DenoiseEngine
+
+        self._require_open()
+        _require_pattern_axes(self.axis_names, 'denoise')
+        _DenoiseEngine.validate_pattern_filter(method, domain, kwargs)
+
+        def denoise_patterns(block):
+            scan = block.array if block.ndim == 4 else block.array[None, ...]
+            engine = _DenoiseEngine(scan, hyperdata_type=self._hyperdata_type)
+            result = engine._apply_to_slices(method, domain, kwargs, progress=False)
+            return block._spawn(result if block.ndim == 4 else result[0])
+
+        return _stream_transform(
+            self, destination, transform=denoise_patterns, output_pattern_shape=self.pattern_shape,
+            history_step=('denoise', dict(method=method, domain=domain, options=kwargs)),
+            preserve_unfold=True, working_memory_mb=working_memory_mb, chunk_shape=chunk_shape,
+            compression=compression, compression_opts=compression_opts,
+            overwrite=overwrite, atomic=atomic, progress=progress,
+        )
+
     def to_polar(self, center=None, r_max=None, output_shape=None, order=1,
                  fill_value=0.0, clip=False, *, destination, working_memory_mb=None,
                  chunk_shape=None, compression='gzip', compression_opts=4,
@@ -530,7 +862,8 @@ class DiffractionSource:
         ``center``, ``r_max``, ``output_shape``, ``order``, ``fill_value`` and
         ``clip`` have the same meanings as :meth:`fourdenoise.HyperData.to_polar`.
         In particular center/radius are Cartesian pixels, and the default
-        center is the subpixel image midpoint. No fitting or hidden alignment
+        center is the stored beam or subpixel image midpoint. Set
+        ``center='midpoint'`` to ignore beam metadata. No fitting or hidden alignment
         is performed. The saved data retains scan calibration/origin,
         acquisition and R/Q records; polar metadata replaces Cartesian
         detector geometry as in the in-memory method.
@@ -549,10 +882,15 @@ class DiffractionSource:
         The source stays open on success/failure and is never modified.
         """
         self._require_open()
+        _require_pattern_axes(self.axis_names, 'to_polar')
         if self._metadata.get('polar_metadata') is not None or self._metadata.get('cepstral_metadata') is not None:
             raise ValueError('to_polar requires Cartesian diffraction data.')
-        _interpolation_options(order, clip)
-        center, r_max, pattern_shape = _polar_spec(self.pattern_shape, center, r_max, output_shape)
+        _interpolation_dtype(self.dtype, order, clip, fill_value)
+        center, r_max, pattern_shape = _polar_spec(
+            self.pattern_shape, center, r_max, output_shape,
+            beam_metadata=self._metadata.get('center_beam_metadata'),
+            conv_factor=self.reciprocal_conv_factor,
+        )
         return _stream_transform(
             self, destination, transform=lambda block: block.to_polar(
                 center=center, r_max=r_max, output_shape=pattern_shape, order=order,
@@ -584,7 +922,7 @@ class DiffractionSource:
         if metadata is None:
             raise ValueError('to_cartesian requires saved polar metadata.')
         _polar_grid(metadata, self.pattern_shape)
-        _interpolation_options(order, clip)
+        _interpolation_dtype(self.dtype, order, clip, fill_value)
         if output_shape is None:
             pattern_shape = (2 * self.pattern_shape[0],) * 2
         elif isinstance(output_shape, str):
@@ -621,6 +959,7 @@ class DiffractionSource:
         Rosetta reader chunk plus tiled numerical work buffers. Unfolding undo
         payloads are not preserved by this geometry-changing operation.
         """
+        _require_pattern_axes(self.axis_names, 'resize')
         return _stream_resize(
             self, destination, shape, domain, method, working_memory_mb=working_memory_mb,
             compression=compression, compression_opts=compression_opts,
@@ -637,13 +976,14 @@ class DiffractionSource:
         set ``a_min=None`` to disable lower clipping. No global background
         estimation, residual inference or denoising is approximated per block.
         Estimate any common background explicitly first. Coordinate/acquisition
-        metadata is retained; partial-block unfolding undo data is omitted.
+        metadata and full saved unfolding undo data are retained.
 
         Return a saved path. Destination, numerical memory budget, compression,
         atomic publication and source ownership follow :meth:`to_polar`. The
         caller's background array is excluded from the budget and never changed.
         """
         self._require_open()
+        _require_pattern_axes(self.axis_names, 'remove_bg')
         background = np.asarray(background.array if isinstance(background, self._reciprocal_type) else background)
         if background.shape != self.pattern_shape:
             raise ValueError(f'background must have shape {self.pattern_shape}.')
@@ -658,6 +998,7 @@ class DiffractionSource:
             self, destination, transform=lambda block: block.remove_bg(
                 background, bg_frac=bg_frac, a_min=a_min, a_max=a_max,
             ), output_pattern_shape=self.pattern_shape, working_memory_mb=working_memory_mb,
+            preserve_unfold=True,
             compression=compression, compression_opts=compression_opts,
             overwrite=overwrite, atomic=atomic, progress=progress,
         )
@@ -684,9 +1025,12 @@ class DiffractionSource:
 
         Detector geometry is preserved and 4D scan origins are offset for
         each block. Unfolding undo metadata is deliberately absent from
-        partial blocks. Iterator reads fail clearly after source closure.
+        partial blocks. A reciprocal unfolding contains scan images, not
+        detector frames: load and fold it first to avoid mislabeling chunks.
+        Iterator reads fail clearly after source closure.
         """
         self._require_open()
+        _require_pattern_axes(self.axis_names, 'iter_chunks')
         lengths = _chunk_lengths(self.shape, chunk_shape, self.dtype,
                                  self._reader_working_memory(working_memory_mb))
         for scan_slices in _source_chunk_slices(self.shape, lengths):
@@ -694,6 +1038,9 @@ class DiffractionSource:
             selection = scan_slices + (slice(None), slice(None))
             array = np.array(self._dataset[selection], copy=True)
             block = self._make_block(array, scan_slices)
+            block._history = _record(self._history, 'select_block',
+                                     dict(bounds=[(s.start, s.stop) for s in scan_slices]),
+                                     block.shape, block.dtype)
             yield scan_slices, block
             del block, array
 
@@ -724,14 +1071,16 @@ class DiffractionSource:
                     f'for pixels, exceeding max_memory_mb={max_memory_mb}. '
                     'Use get_dp/iter_chunks or explicitly increase the limit.'
                 )
+        fast = _fast_scan_axis(self._dataset)
         lengths = _chunk_lengths(self.shape, self.scan_shape, self.dtype,
-                                 self._reader_working_memory(working_memory_mb))
+                                 self._reader_working_memory(working_memory_mb), fast_axis=fast)
         array = np.empty(self.shape, dtype=self.dtype)
-        for scan_slices in _source_chunk_slices(self.shape, lengths):
+        for scan_slices in _source_chunk_slices(self.shape, lengths, fast):
             self._require_open()
             selection = scan_slices + (slice(None), slice(None))
             array[selection] = self._dataset[selection]
         result = self._hyperdata_type(array, **self.metadata)
+        result._history = self._history
         if self._unfold_loader is not None:
             result.unfold_metadata = _clone_unfold_metadata(
                 self._unfold_loader(), share_payload=True,
@@ -745,26 +1094,42 @@ def _open_diffraction_source(filename, hyperdata_type, reciprocal_type, *, real_
                              real_conv_factor=None, reciprocal_units=None,
                              reciprocal_conv_factor=None, real_origin=None,
                              backend='auto', reader=None, dataset=None,
-                             axis_order=None, reader_kwargs=None):
+                             axis_order=None, reader_kwargs=None, raw_shape=None,
+                             raw_dtype=np.float32, raw_order='C', raw_trim_meta=None,
+                             raw_trim_dims=(128, 128), metadata_path='auto', mat_variable=None,
+                             header_only=False):
     """Select a backend and own its resource for the source's entire lifetime."""
     path = Path(filename).expanduser()
     suffix = path.suffix.lower()
     if not isinstance(backend, str) or backend not in ('auto', 'native', 'rosetta'):
         raise ValueError("backend must be 'auto', 'native' or 'rosetta'.")
-    native_suffixes = {'.npy', '.h5', '.hdf5', '.hdf', '.4denoise'}
+    native_suffixes = {'.npy', '.h5', '.hdf5', '.hdf', '.4denoise', '.raw', '.mat'}
+    if suffix == '.emd' and (backend == 'native' or (
+            reader is None and backend == 'auto' and _is_native_emd(path))):
+        native_suffixes.add('.emd')
     rosetta_requested = reader is not None or backend == 'rosetta' or (
         backend == 'auto' and suffix not in native_suffixes
     )
     if backend == 'native' and (rosetta_requested or suffix not in native_suffixes):
-        raise ValueError('Native disk-backed open supports .npy, .h5, .hdf5, .hdf and .4denoise files.')
-    if not rosetta_requested and any(item is not None for item in (dataset, axis_order, reader_kwargs)):
-        raise ValueError('dataset, axis_order and reader_kwargs require a RosettaSciIO reader.')
+        raise ValueError('Native disk-backed open supports NumPy, raw, MATLAB v7.3, HDF5, EMD and .4denoise.')
+    if not rosetta_requested and any(item is not None for item in (dataset, reader_kwargs)):
+        raise ValueError('dataset and reader_kwargs require a RosettaSciIO reader.')
     if not path.is_file():
         raise FileNotFoundError(f"'{path}' does not exist or is not a file.")
     if rosetta_requested and hdf5_dataset is not None:
         raise ValueError('For RosettaSciIO use dataset or reader_kwargs, not hdf5_dataset.')
-    if suffix == '.npy' and hdf5_dataset is not None:
-        raise ValueError('hdf5_dataset applies only to HDF5 files, not .npy files.')
+    if suffix in ('.npy', '.raw', '.mat') and hdf5_dataset is not None:
+        raise ValueError('hdf5_dataset applies only to HDF5 files. For .mat use mat_variable.')
+    if (rosetta_requested or suffix != '.raw') and (
+        raw_shape is not None or raw_trim_meta is not None or metadata_path != 'auto'
+        or raw_order != 'C' or np.dtype(raw_dtype) != np.dtype(np.float32)
+        or tuple(raw_trim_dims) != (128, 128)
+    ):
+        raise ValueError('Raw options and metadata_path apply only to native .raw files.')
+    if mat_variable is not None and (suffix != '.mat' or rosetta_requested):
+        raise ValueError('mat_variable applies only to native .mat files.')
+    if not rosetta_requested and axis_order is not None and suffix in ('.raw', '.mat'):
+        raise ValueError('axis_order applies only to native NumPy, HDF5 and RosettaSciIO sources.')
     overrides = {
         'real_units': real_units, 'real_conv_factor': real_conv_factor,
         'reciprocal_units': reciprocal_units,
@@ -779,6 +1144,9 @@ def _open_diffraction_source(filename, hyperdata_type, reciprocal_type, *, real_
         ) as (array, metadata, label, close_callback):
             try:
                 metadata = _source_metadata(metadata, overrides, hyperdata_type, array.shape[-2:])
+                if header_only:
+                    yield _source_header(path, 'rosetta', array, metadata, overrides, label)
+                    return
                 source = DiffractionSource(
                     array, hyperdata_type, reciprocal_type, metadata=metadata,
                     backend='rosetta', filename=path, dataset_path=label,
@@ -788,29 +1156,72 @@ def _open_diffraction_source(filename, hyperdata_type, reciprocal_type, *, real_
             finally:
                 if source is not None:
                     source.close()
-    elif suffix == '.npy':
-        dataset = np.load(path, mmap_mode='r', allow_pickle=False)
+    elif suffix in ('.npy', '.raw'):
+        metadata = {}
+        if suffix == '.raw':
+            dtype, stored, shape = _raw_layout(
+                path, raw_shape, raw_dtype, raw_order, raw_trim_meta, raw_trim_dims,
+            )
+            acquisition = _load_acquisition_metadata(path, metadata_path)
+            if acquisition:
+                _validate_acquisition_shape(acquisition, shape)
+                metadata['acquisition_metadata'] = acquisition
+            dataset = np.memmap(path, dtype=dtype, mode='r', shape=stored, order=raw_order)
+            dataset = dataset[..., :shape[-2], :shape[-1]]
+            backend_name = 'raw'
+        else:
+            dataset = np.load(path, mmap_mode='r', allow_pickle=False)
+            stored = getattr(dataset, 'shape', None)
+            backend_name = 'numpy'
         if not isinstance(dataset, np.memmap):
             if hasattr(dataset, 'close'):
                 dataset.close()
             raise ValueError('Expected one memory-mappable .npy array, not a NumPy archive.')
         close_callback = dataset._mmap.close
         try:
-            metadata = _source_metadata({}, overrides, hyperdata_type, dataset.shape[-2:])
+            if axis_order is not None:
+                order = _axis_permutation(dataset.ndim, axis_order)
+                metadata['acquisition_metadata'] = dict(
+                    format='NumPy', source_shape=dataset.shape, axis_order=order,
+                    effective_axes=_axis_names(dataset.ndim), axis_order_source='explicit',
+                )
+                dataset = dataset.transpose(order)
+            metadata = _source_metadata(metadata, overrides, hyperdata_type, dataset.shape[-2:])
+            if header_only:
+                yield _source_header(path, backend_name, dataset, metadata, overrides,
+                                     stored_shape=stored)
+                return
             source = DiffractionSource(
                 dataset, hyperdata_type, reciprocal_type, metadata=metadata,
-                backend='numpy', filename=path, close_callback=close_callback,
-                real_type=real_type,
+                backend=backend_name, filename=path, close_callback=close_callback,
+                real_type=real_type, load_settings=(
+                    dict(raw_shape=raw_shape, raw_order=raw_order, raw_dtype=str(dtype),
+                         raw_trim_meta=raw_trim_meta, raw_trim_dims=raw_trim_dims)
+                    if backend_name == 'raw' else None
+                ),
             )
             yield source
         finally:
             source.close() if source is not None else close_callback()
     else:
+        if suffix == '.mat' and not h5py.is_hdf5(path):
+            if header_only:
+                from types import SimpleNamespace
+                name, shape, kind = _mat_layout(path, mat_variable)
+                dtype = {'single': 'float32', 'double': 'float64', 'logical': 'bool'}.get(kind, kind)
+                metadata = _source_metadata({}, overrides, hyperdata_type, shape[-2:])
+                yield _source_header(path, 'mat', SimpleNamespace(shape=shape, dtype=dtype),
+                                     metadata, overrides, name, matlab_class=kind)
+                return
+            raise ValueError('Only MATLAB v7.3 supports lazy access. Use HyperData(path) for earlier MAT files.')
         file = h5py.File(path, 'r')
         try:
-            metadata, unfold_loader = {}, None
+            metadata, unfold_loader, unfold = {}, None, None
+            saved_history = None
             file_format = _decode_hdf5_value(file.attrs.get('fourdenoise_format'))
             if file_format == _HYPERDATA_HDF5_FORMAT:
+                if axis_order is not None:
+                    raise ValueError('axis_order cannot override a saved HyperData coordinate system.')
                 version = _checked_hyperdata_format_version(file, path)
                 if hdf5_dataset is not None and str(hdf5_dataset).strip('/\\') != 'array':
                     raise ValueError(
@@ -822,6 +1233,8 @@ def _open_diffraction_source(filename, hyperdata_type, reciprocal_type, *, real_
                 dataset = file['array']
                 if 'metadata' in file:
                     group = file['metadata']
+                    if 'processing_history' in group and not header_only:
+                        saved_history = _read_hdf5_value(group, 'processing_history')
                     metadata = {
                         key: _read_hdf5_value(group, key)
                         for key in _SOURCE_METADATA_KEYS if key in group
@@ -829,19 +1242,61 @@ def _open_diffraction_source(filename, hyperdata_type, reciprocal_type, *, real_
                     if 'unfold_metadata' in group and _decode_hdf5_value(
                         group['unfold_metadata'].attrs.get('kind')
                     ) != 'none':
-                        def unfold_loader():
+                        fields = group['unfold_metadata']
+                        if 'restore_geometry' in fields and any(v is not None for v in overrides.values()):
+                            raise ValueError('Use unfold(undo=True) before overriding saved calibration.')
+                        unfold = {key: _read_hdf5_value(fields, key)
+                                  for key in ('method', 'domain', 'detector_axes')
+                                  if key in fields}
+
+                        def load_saved_unfolding():
                             saved = {'unfold_metadata': _read_hdf5_value(group, 'unfold_metadata')}
                             return _migrate_hyperdata_metadata(saved, version)['unfold_metadata']
+
+                        unfold_loader = load_saved_unfolding
                 metadata = _migrate_hyperdata_metadata(metadata, version)
             elif suffix == '.4denoise':
                 raise ValueError(f"'{path}' is not a valid 4Denoise HyperData save file.")
+            elif suffix == '.mat':
+                dataset = _select_hdf5_dataset(file, mat_variable, selector_name='mat_variable',
+                                               exclude_internal=True, list_ambiguous=header_only)
+                if not isinstance(dataset, list):
+                    order = tuple(range(dataset.ndim))
             else:
-                dataset = _select_hdf5_dataset(file, hdf5_dataset)
+                dataset = _select_hdf5_dataset(file, hdf5_dataset, list_ambiguous=header_only)
+                if not isinstance(dataset, list):
+                    order, metadata = _hdf5_layout(dataset, axis_order)
+            if isinstance(dataset, list):
+                yield dict(filename=str(path.resolve()), backend='hdf5', dataset_path=None,
+                           candidates=dataset, selector='mat_variable' if suffix == '.mat' else 'hdf5_dataset')
+                return
+            dataset_path = dataset.name
+            stored = dataset.shape
+            if file_format != _HYPERDATA_HDF5_FORMAT and order != tuple(range(dataset.ndim)):
+                dataset = _OrderedArray(dataset, order)
+            # A file without recorded steps starts with its stored calibration,
+            # before any overrides made during this particular open.
+            load_settings = None
+            if file_format == _HYPERDATA_HDF5_FORMAT and saved_history is None and not header_only:
+                load_settings = _history_calibration(metadata)
+            elif mat_variable is not None:
+                load_settings = {'mat_variable': mat_variable}
             metadata = _source_metadata(metadata, overrides, hyperdata_type, dataset.shape[-2:])
+            if header_only:
+                yield _source_header(
+                    path, 'hdf5', dataset, metadata, overrides, dataset_path,
+                    stored_shape=stored, saved=file_format == _HYPERDATA_HDF5_FORMAT,
+                    unfold=unfold,
+                )
+                return
             source = DiffractionSource(
                 dataset, hyperdata_type, reciprocal_type, metadata=metadata,
-                backend='hdf5', filename=path, dataset_path=dataset.name,
+                backend='hdf5', filename=path, dataset_path=dataset_path,
                 close_callback=file.close, unfold_loader=unfold_loader,
+                saved_history=saved_history,
+                load_overrides=overrides if file_format == _HYPERDATA_HDF5_FORMAT else None,
+                load_settings=load_settings,
+                unfold_axes=_unfolded_axis_names(unfold, dataset.ndim) if unfold is not None else None,
                 real_type=real_type,
             )
             yield source

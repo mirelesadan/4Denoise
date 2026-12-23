@@ -17,7 +17,6 @@ dependencies = [
   "h5py>=3.10,<4",
   "tqdm>=4.66,<5",
   "opencv-python-headless>=4.10,<5",
-  "numba>=0.61,<1",
   "tensorly>=0.9,<1",
   "threadpoolctl>=3,<4",
 ]
@@ -56,9 +55,15 @@ docs-test = [
 [tool.setuptools]
 py-modules = [
   "fourdenoise",
+  "fourdenoise_axes",
+  "fourdenoise_alignment",
+  "fourdenoise_braggness",
   "fourdenoise_denoising",
+  "fourdenoise_diagnostics",
   "fourdenoise_views",
   "fourdenoise_geometry",
+  "fourdenoise_history",
+  "fourdenoise_intensity",
   "fourdenoise_metadata",
   "fourdenoise_rq",
   "fourdenoise_reductions",

@@ -15,22 +15,24 @@ For each complete Cartesian diffraction pattern `D`:
 
 1. Smooth `D` with a Gaussian (`reflect` boundaries, truncation at four sigma).
 2. Calculate `R = maximum(D - Gaussian(D), 0)`.
-3. Select pixels with `inner <= radius < outer` around `(ky, kx)`.
+3. Select pixels with `inner <= radius < outer` around `(Ky, Kx)`.
 4. Sum the largest `top_pixels` selected residuals.
 5. Divide by `max(sum(D inside the annulus), denominator_floor)`.
 
 Explicit center, radius, and sigma settings are in **detector pixels**,
 independent of reciprocal calibration. The Gaussian operates on the full
 pattern before annulus selection and never mixes neighboring scan positions.
-The outer bound is exclusive; these conventions must not be confused with
-`virtual_image`.
+The default outer edge is exclusive, as in `virtual_image` and the radial
+`apply_mask`. Use `include_outer=True` to include the rim. Unlike a virtual
+detector set to automatic units, Braggness always uses pixel radii.
 
 Omitting `center` uses the dataset's current beam metadata, in this order:
 `center_px`, `mean_fit_center_px`, then `center_calibrated` converted to pixels.
 Alignment records this metadata on the **returned aligned object**. Without a
-stored center, the fallback is the subpixel image center. Explicit `center`
-always takes priority; stale or malformed metadata raises an error. The
-resolved pixel pair and its source are recorded in `result.metadata`.
+stored center, the fallback is the subpixel image center. An explicit
+`(Ky, Kx)` pair takes priority. `center="midpoint"` ignores any stored fit;
+stale or malformed metadata raises an error when used. The resolved pixel
+pair and its source are recorded in `result.metadata`.
 
 ## Example
 
@@ -100,10 +102,25 @@ Float16 is promoted to float32; integer and other float inputs use float64
 temporaries. Extended precision is reduced, and very large integers can lose
 precision during conversion. See the API docstring for numerical-failure policy.
 
-Memory use beyond the source consists of score/validity scan maps, a
-detector-sized mask, and per-pattern temporaries. Trimmed and flipped views
-are indexed directly, without flattening/copying the acquisition. The source,
-its metadata, and its backing file remain unchanged.
+## Evaluate a Large Scan
+
+```python
+with HyperData.open("aligned.4denoise") as source:
+    result = source.get_braggness(
+        annulus=(18, 50), sigma=2, top_pixels=50,
+        working_memory_mb=32, progress=True,
+    )
+
+result.as_real_space().show()
+```
+
+Use the same parameters on a `HyperData` object or a source. A Boolean
+`scan_mask` restricts reads to selected patterns; it is not a detector mask.
+The Gaussian filter runs on small batches over `(Ky, Kx)` only. The budget
+covers estimated temporary numerical buffers, not returned score/validity
+maps, metadata or backend caches. A 3D stack produces 1D results; only 2D
+scan maps support `as_real_space()`. Trimmed and flipped views are indexed
+without flattening or copying the entire acquisition.
 
 ## Invalid Positions and Interpretation
 

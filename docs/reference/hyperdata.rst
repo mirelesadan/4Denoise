@@ -13,7 +13,13 @@ before using a method on a new dataset.
 Loading and metadata
 --------------------
 
+.. automethod:: fourdenoise.HyperData.inspect
+
+.. autoattribute:: fourdenoise.HyperData.axis_names
+
 .. automethod:: fourdenoise.HyperData.metadata_summary
+
+.. automethod:: fourdenoise.HyperData.history
 
 .. automethod:: fourdenoise.HyperData.open
 
@@ -44,13 +50,33 @@ optional readers, and the distinction between acquisition records and active
 calibration. Global tensor denoising is not implicitly streamed.
 
 .. autoclass:: fourdenoise.DiffractionSource
-   :members: shape, ndim, dtype, nbytes, scan_shape, pattern_shape, real_shape, backend, filename, dataset_path, metadata, reader_metadata, reader_chunk_nbytes, has_unfold_metadata, closed
+   :members: shape, axis_names, ndim, dtype, nbytes, scan_shape, pattern_shape, real_shape, backend, filename, dataset_path, metadata, reader_metadata, reader_chunk_nbytes, has_unfold_metadata, closed
 
 .. automethod:: fourdenoise.DiffractionSource.get_dp
 
 .. automethod:: fourdenoise.DiffractionSource.virtual_image
 
 .. automethod:: fourdenoise.DiffractionSource.get_peaks
+
+.. automethod:: fourdenoise.DiffractionSource.get_braggness
+
+.. automethod:: fourdenoise.DiffractionSource.history
+
+.. automethod:: fourdenoise.DiffractionSource.preview_alignment
+
+.. automethod:: fourdenoise.DiffractionSource.alignment
+
+.. automethod:: fourdenoise.DiffractionSource.block_direct_beam
+
+.. automethod:: fourdenoise.DiffractionSource.rotate_dps
+
+.. automethod:: fourdenoise.DiffractionSource.clip
+
+.. automethod:: fourdenoise.DiffractionSource.normalize
+
+.. automethod:: fourdenoise.DiffractionSource.standardize
+
+.. automethod:: fourdenoise.DiffractionSource.denoise
 
 .. automethod:: fourdenoise.DiffractionSource.to_polar
 
@@ -85,6 +111,10 @@ Viewing and geometry
 
 .. automethod:: fourdenoise.HyperData.resize
 
+.. automethod:: fourdenoise.HyperData.rotate_dps
+
+.. automethod:: fourdenoise.HyperData.apply_mask
+
 .. automethod:: fourdenoise.HyperData.to_polar
 
 .. automethod:: fourdenoise.HyperData.to_cartesian
@@ -94,7 +124,13 @@ Preprocessing and denoising
 
 .. automethod:: fourdenoise.HyperData.clip
 
+.. automethod:: fourdenoise.HyperData.normalize
+
+.. automethod:: fourdenoise.HyperData.standardize
+
 .. automethod:: fourdenoise.HyperData.remove_bg
+
+.. automethod:: fourdenoise.HyperData.preview_alignment
 
 .. automethod:: fourdenoise.HyperData.alignment
 
