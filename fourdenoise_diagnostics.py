@@ -408,3 +408,132 @@ def _plot_peak_examples(peaks, *, n, data, indices, axis_units, cmap, power, vmi
     except Exception:
         plt.close(fig)
         raise
+
+
+
+def _plot_measurements(result, *, axis_units, figsize, show):
+    """Summarize refined spots without pooling masked or rejected measurements."""
+    from collections import Counter
+
+    single = not result.scan_shape
+    geometry = _scan_axes(result.scan_shape or (1,), result.real_units, result.real_conv_factor,
+                          result.real_origin, axis_units)
+    fig, axes = plt.subplots(2, 3, figsize=figsize, layout='constrained')
+    values = np.full((5, *(result.status.shape if single else result.scan_shape)), np.nan)
+    statuses = Counter()
+    for idx in np.ndindex(result.scan_shape):
+        labels = result.status[idx]
+        statuses.update(labels)
+        if not result.processed_mask[idx]:
+            continue
+        good = labels == 'success'
+        if single:
+            values[0] = good
+        else:
+            values[0][idx] = good.sum()
+        for col, local in enumerate((
+            result.intensity[idx], result.snr[idx],
+            np.linalg.norm(result.displacement_px[idx], axis=-1),
+            np.linalg.norm(result.center_se_px[idx], axis=-1) / np.sqrt(2.),
+        ), 1):
+            if single:
+                values[col] = local
+            else:
+                keep = good & np.isfinite(local)
+                if keep.any():
+                    values[col][idx] = np.median(local[keep])
+    titles = ('Accepted' if single else 'Accepted peaks', 'Net intensity', 'Contrast SNR',
+              'Displacement (px)', 'Center SE, RMS per axis (px)')
+    for k, (ax, title, cmap) in enumerate(zip(
+            axes.flat, titles, ('viridis', 'magma', 'cividis', 'inferno', 'magma'))):
+        if not single and k:
+            title = 'Median ' + title[0].lower() + title[1:]
+        empty = 'No finite measurements'
+        if k == 4:
+            if result.method in ('CoM', 'gaussian', 'elliptical_gaussian'):
+                empty = f'No center SE for {result.method}\nTry background_com or gaussian_background'
+            else:
+                empty = 'No usable center errors\nCheck noise and accepted rows'
+        _field(ax, geometry, values[k], title, cmap, vmin=0 if k in (0, 3, 4) else None, empty=empty)
+        if single:
+            ax.set_xlabel('Peak index')
+    ax = axes.flat[-1]
+    if statuses:
+        names = list(statuses)
+        colors = ['#126e75' if name == 'success' else '#b36032' for name in names]
+        bars = ax.barh(names, list(statuses.values()), color=colors)
+        ax.bar_label(bars, padding=3)
+        ax.margins(x=.2)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+    else:
+        ax.text(.5, .5, 'No seeds', ha='center', transform=ax.transAxes)
+    ax.set(title='Measurement status', xlabel='Seeds')
+    processed = result.processed_mask.sum()
+    fig.suptitle(f'{result.method} | {processed} processed, '
+                 f'{result.processed_mask.size - processed} skipped | '
+                 f'{statuses["success"]} accepted spots')
+    if show:
+        plt.show()
+    return fig, axes
+
+
+
+def _plot_measured_spot(result, data, peak, *, index, cmap, power, vmin, vmax, figsize, show):
+    """Read a single pattern, crop the displayed pixels, and keep absolute axes."""
+    from fourdenoise_localization import _ring_outer
+
+    if getattr(data, 'shape', None) != result.scan_shape + result.pattern_shape:
+        raise ValueError('data must match the original scan and detector dimensions.')
+    if getattr(data, 'closed', False):
+        raise ValueError('Reopen the diffraction source to inspect this spot.')
+    axes = getattr(data, 'axis_names', None)
+    if getattr(data, 'is_polar', False) or (axes and axes[-2:] != ('Ky', 'Kx')):
+        raise ValueError('Spot overlays require Cartesian diffraction patterns.')
+    if index is None:
+        idx = ()
+    elif isinstance(index, (tuple, list)):
+        idx = tuple(index)
+    else:
+        idx = (index,)
+    if len(idx) != len(result.scan_shape) or any(
+            isinstance(i, bool) or not isinstance(i, Integral) or not 0 <= i < dim
+            for i, dim in zip(idx, result.scan_shape)):
+        raise ValueError(f'index must address one pattern in scan shape {result.scan_shape}.')
+    if isinstance(peak, bool) or not isinstance(peak, Integral) or not 0 <= peak < len(result.seeds[idx]):
+        raise ValueError('peak must be a valid zero-based seed number for this pattern.')
+    seed = result.seeds[idx][peak]
+    if not (np.isfinite(seed).all() and (seed >= 0).all() and (seed < result.pattern_shape).all()):
+        raise ValueError('This seed is outside the detector or nonfinite.')
+    if hasattr(data, 'get_dp'):
+        pattern = data.get_dp(*idx, selection_units='pixels').array
+    else:
+        pattern = getattr(data, 'array', data)[idx]
+    radius = result.radii_px[idx][peak]
+    outer = _ring_outer(radius)
+    y0, x0 = np.maximum(0, np.floor(seed - outer - 1)).astype(int)
+    y1, x1 = np.minimum(result.pattern_shape, np.ceil(seed + outer + 2)).astype(int)
+    draw = _pattern_display(cmap, power, vmin, vmax)
+    fig, ax = plt.subplots(figsize=figsize, layout='constrained')
+    try:
+        extent = (x0 - .5, x1 - .5, y1 - .5, y0 - .5)
+        draw(ax, pattern[y0:y1, x0:x1], extent=extent, interpolation='nearest')
+        ax.add_patch(Circle(seed[::-1], radius, fill=False, ec='#ffd17b', lw=1.3))
+        ax.add_patch(Circle(seed[::-1], outer, fill=False, ec='#ffd17b', ls='--', lw=1.2))
+        ax.scatter(*seed[::-1], marker='+', s=95, color='#ffd17b', label='Seed')
+        center = result.centers[idx][peak]
+        if np.isfinite(center).all():
+            ax.scatter(*center[::-1], marker='o', s=105, facecolors='none', linewidths=1.7,
+                       edgecolors='#12dccc', label='Refined')
+        status, snr = result.status[idx][peak], result.snr[idx][peak]
+        text = f'{snr:.2f}' if np.isfinite(snr) else 'unknown'
+        location = f'{idx} | ' if idx else ''
+        ax.set(title=f'{location}Peak {peak}: {status} | SNR {text}', aspect='equal',
+               xlim=extent[:2], ylim=extent[2:], xlabel='Kx (px)', ylabel='Ky (px)')
+        ax.legend(loc='upper center', bbox_to_anchor=(.5, -.14), ncol=2,
+                  facecolor='#172632', labelcolor='white', framealpha=1)
+        if show:
+            plt.show()
+        return fig, ax
+    except Exception:
+        plt.close(fig)
+        raise

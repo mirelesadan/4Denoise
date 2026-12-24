@@ -187,6 +187,9 @@ from fourdenoise_intensity import (
 )
 from fourdenoise_sources import DiffractionSource, _open_diffraction_source
 from fourdenoise_history import _encode_history, _history_calibration, _history_copy, _initial_history, _record
+from fourdenoise_localization import (
+    PeakMeasurements, _measure_centers, _peak_pixels, _peak_radii, _strain_measurements,
+)
 from fourdenoise_peaks import (
     PeakDiagnostics, PeakScanResult, _map_peak_tables, _peak_layout, _validate_peak_options,
     _detect_scan_peaks, _finite_peak_scalar, _new_peak_scan, _peak_entry,
@@ -2703,28 +2706,6 @@ def combine_strain_maps(strain_maps: np.ndarray,
     return final_strain_maps
 
 
-def _peak_radii(r, num_peaks):
-    """Return one integration radius per peak without changing the input."""
-    radii = np.asarray(r, dtype=float)
-    if not np.isfinite(radii).all() or np.any(radii <= 0):
-        raise ValueError('Peak radii must be finite and positive.')
-    if radii.ndim == 0:
-        return np.full(num_peaks, radii.item())
-    if radii.shape != (num_peaks,):
-        raise ValueError("r must be a scalar or contain one radius per peak.")
-    return radii
-
-
-def _peak_pixels(values):
-    """Check one table, allowing empty detections to pass through the scan."""
-    coords = np.asarray(values)
-    if coords.ndim == 1 and not coords.size:
-        return np.empty((0, 2))
-    if coords.ndim != 2 or coords.shape[1] != 2 or coords.dtype.kind not in 'iuf':
-        raise ValueError('Supply (n_peaks, 2) pixel coordinates in (Ky, Kx) order.')
-    return coords
-
-
 @lru_cache(maxsize=32)
 def _spot_window(radius):
     """Cache only small immutable windows common to many scan positions."""
@@ -2738,13 +2719,17 @@ def _spot_window(radius):
 
 def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
     """Refine one peak in a local zero-padded window of a 2D array."""
+    if method not in ('CoM', 'gaussian', 'elliptical_gaussian'):
+        raise ValueError("method must be 'CoM', 'gaussian', or 'elliptical_gaussian'.")
+    height, width = array.shape
+    if not (0 <= ky < height and 0 <= kx < width):
+        return np.nan, np.nan
     pad_width = int(np.ceil(r))
     ky_padded, kx_padded = ky + pad_width, kx + pad_width
     half, mask, axis = _spot_window(r) if r <= 64 else _spot_window.__wrapped__(r)
 
     ymin, ymax = int(ky_padded - half), int(ky_padded + half) + 1
     xmin, xmax = int(kx_padded - half), int(kx_padded + half) + 1
-    height, width = array.shape
     py0, py1, _ = slice(ymin, ymax).indices(height + 2 * pad_width)
     px0, px1, _ = slice(xmin, xmax).indices(width + 2 * pad_width)
     sy0, sy1 = max(py0, pad_width), min(py1, pad_width + height)
@@ -2771,7 +2756,12 @@ def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
         side = min(*spot_data.shape, *mask.shape)
         spot_data, mask = spot_data[:side, :side], mask[:side, :side]
         axis = axis[:side]
-    masked_spot_data = spot_data * mask
+    # Neither padding nor the zeroes outside the disk are evidence of a peak.
+    visible = np.s_[sy0 - py0:sy1 - py0, sx0 - px0:sx1 - px0]
+    samples = spot_data[visible][mask[visible]]
+    if not samples.size or not np.isfinite(samples).all() or samples.max() == samples.min():
+        return np.nan, np.nan
+    masked_spot_data = np.where(mask, spot_data, 0)
 
     if method == 'CoM':
         mass = masked_spot_data.sum()
@@ -2781,10 +2771,8 @@ def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
         com_x = (masked_spot_data * axis).sum() / mass
     elif method == 'gaussian':
         com_y, com_x = fit_gaussian_2d(masked_spot_data)
-    elif method == 'elliptical_gaussian':
-        com_y, com_x = fit_elliptical_gaussian_2d(masked_spot_data)
     else:
-        raise ValueError("method must be 'CoM', 'gaussian', or 'elliptical_gaussian'.")
+        com_y, com_x = fit_elliptical_gaussian_2d(masked_spot_data)
 
     if plotSpot:
         base_cmap = plt.cm.turbo
@@ -2798,6 +2786,48 @@ def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
         plt.show()
 
     return com_y + ymin - pad_width, com_x + xmin - pad_width
+
+
+def _refine_centers(array, r, ref_coords, method, *, real_mask=None, progress=False, show=False,
+                    return_details=False, min_snr=None, max_shift=None, noise_sigma=None,
+                    iterations=1, template=None, min_fit_score=None, min_support=None, **geometry):
+    """Keep the original coordinates-only path free of diagnostic allocations."""
+    if not isinstance(return_details, (bool, np.bool_)):
+        raise TypeError('return_details must be boolean.')
+    if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations < 1:
+        raise ValueError('iterations must be a positive integer.')
+    original = (isinstance(method, str) and method in ('CoM', 'gaussian', 'elliptical_gaussian')
+                and not isinstance(ref_coords, (PeakScanResult, PeakDetectionResult))
+                and not return_details and iterations == 1 and template is None and min_fit_score is None
+                and min_snr is None and max_shift is None and noise_sigma is None and min_support is None)
+    if original:
+        if array.ndim == 2:
+            return _peak_centers_from_array(array, r, ref_coords, method=method, show=show)
+        return _map_peak_tables(
+            array, ref_coords, 'ref_coords',
+            lambda pattern, coords: _peak_centers_from_array(pattern, r, coords, method=method),
+            refine=True, real_mask=real_mask, progress=progress, description='Computing centers',
+        )
+    synthetic = None
+    if isinstance(ref_coords, PeakDetectionResult):
+        synthetic = ref_coords.synthetic_mask
+        if array.ndim > 2:
+            synthetic = np.broadcast_to(synthetic, (*array.shape[:-2], len(synthetic)))
+        ref_coords = ref_coords.coords
+    result = _measure_centers(
+        array, r, ref_coords, method, legacy_center=_spot_center_from_array,
+        return_details=return_details, iterations=iterations, template=template, min_snr=min_snr,
+        max_shift=max_shift, noise_sigma=noise_sigma, real_mask=real_mask, progress=progress,
+        synthetic_mask=synthetic, min_fit_score=min_fit_score, min_support=min_support, **geometry,
+    )
+    if show:
+        coords = result.centers if return_details else result
+        _, ax = plt.subplots()
+        ax.imshow(array, cmap='gray')
+        ax.scatter(coords[:, 1], coords[:, 0], facecolors='none', edgecolors='tab:orange')
+        ax.set(xlabel='Kx (pixels)', ylabel='Ky (pixels)', title='Refined centers')
+        plt.show()
+    return result
 
 
 def _peak_centers_from_array(array, r, ref_coords, method='CoM', show=False):
@@ -7623,7 +7653,9 @@ class HyperData:
         return result if return_scan else entries.tolist()
         
         
-    def get_centers(self, r, ref_coords, method='CoM', real_mask=None, *, progress=True):
+    def get_centers(self, r, ref_coords, method='CoM', real_mask=None, *, progress=True,
+                    return_details=False, iterations=1, max_shift=None, min_snr=None,
+                    noise_sigma=None, template=None, min_fit_score=None, min_support=None):
         """Refine a shared or per-pattern set of Bragg peak coordinates.
 
         Parameters
@@ -7636,25 +7668,71 @@ class HyperData:
             have shape ``(Ry, Rx, n_peaks, 2)`` or ``(N, n_peaks, 2)``.
             Nested lists and scan-shaped object arrays such as
             ``PeakScanResult.coords`` (in pixels) can have different counts.
-        method : {'CoM', 'gaussian', 'elliptical_gaussian'}, optional
-            Local center-refinement method, applied to each diffraction pattern.
+            Pass a pixel-space ``PeakScanResult`` or ``PeakDetectionResult``
+            directly to exclude synthetic rows and preserve skipped patterns.
+        method : str, default 'CoM'
+            ``'CoM'`` uses raw counts. ``'background_com'`` uses signed
+            excess over an annular median. ``'gaussian_background'`` fits
+            a positive axis-aligned Gaussian, two widths and a local plane
+            on real disk pixels. ``'template'`` fits the continuous shift,
+            amplitude and background plane of a supplied patch. The original ``'gaussian'``
+            and ``'elliptical_gaussian'`` masked fits remain available.
         real_mask : ndarray of bool, optional
             Only for 4D scans. False entries skip refinement and yield zeros
             with the original peak count, not measured coordinates.
         progress : bool, default True
             Show a single scan progress bar.
+        return_details : bool, default False
+            Return a :class:`PeakMeasurements` table with physical measurements,
+            status and conditional center errors. Failed or masked coordinates
+            are NaN. Ordinary array calls retain zeros for masked positions.
+        iterations : int, default 1
+            Maximum number of refinement passes. Recenter on the previous
+            estimate until movement is below 0.001 px. Signal diagnostics
+            always use the original seed, not a brighter displaced aperture.
+        max_shift : float, optional
+            Bound total displacement in pixels. The upper limit is always
+            the original radius; use a smaller bound for close neighbors.
+        min_snr : float, optional
+            Reject disk-to-ring contrast below this SNR and reject unknown noise.
+            No SNR cutoff by default. A positive uniform disk is never a peak.
+        noise_sigma : float, optional
+            Known positive per-pixel noise SD in intensity units. Otherwise
+            use sample SD in the ring. A constant ring means unknown noise.
+        min_fit_score : float, optional
+            Minimum fraction (0 to 1) of variation beyond a background plane
+            explained by ``'gaussian_background'`` or ``'template'``.
+        min_support : int, optional
+            Minimum number of 8-connected pixels at half prominence around
+            the brightest pixel. Use 2 to reject isolated detector spikes
+            only if true spots span multiple pixels.
+        template : array-like, optional
+            Required only for ``method='template'``. A finite odd-by-odd
+            patch whose midpoint is the feature origin. Use a clean border.
 
         Returns
         -------
-        ndarray or list
-            A dense table per scan position, or a nested list of per-pattern
-            arrays for ragged inputs. Peak row order is preserved.
+        ndarray, list or PeakMeasurements
+            Per-pattern tables in the input order. Arrays use ``(Ky, Kx)``
+            detector pixels; ragged coordinate-only returns are nested lists.
+
+        Notes
+        -----
+        Details, quality options and new estimators require finite disk pixels
+        and positive net signal. The background ring extends from ``r`` to
+        ``r + max(2, r/2)`` and needs eight finite pixels. If SNR is low,
+        noise alone can pass a positivity test. Verify thresholds on controls.
+        If two accepted rows converge within 0.001 pixel, both are marked
+        ``'coincident'`` rather than double counting the same measurement.
         """
         self._check_peak_axes('get_centers')
-        return _map_peak_tables(
-            self.array, ref_coords, 'ref_coords',
-            lambda pattern, coords: _peak_centers_from_array(pattern, r, coords, method=method),
-            refine=True, real_mask=real_mask, progress=progress, description='Computing centers',
+        return _refine_centers(
+            self.array, r, ref_coords, method, real_mask=real_mask, progress=progress,
+            return_details=return_details, iterations=iterations, max_shift=max_shift,
+            min_snr=min_snr, noise_sigma=noise_sigma, template=template, min_fit_score=min_fit_score,
+            min_support=min_support,
+            real_units=self.real_units, real_conv_factor=self.real_conv_factor,
+            real_origin=self.real_origin,
         )
 
     def _check_peak_axes(self, operation):
@@ -7681,15 +7759,18 @@ class HyperData:
         ----------
         r : float or sequence of floats, default 6
             Radius in pixels, or one radius per peak in each pattern.
-        centers : array-like or nested list, optional
+        centers : array-like, nested list or PeakMeasurements, optional
             Absolute pixel coordinates in ``(Ky, Kx)`` order. Use a shared
             ``(n_peaks, 2)`` table, dense scan array, nested list or a
-            scan-shaped object array of individual tables.
+            scan-shaped object array of individual tables. For structured
+            measurements, integrate around the refined centers (not the
+            background-corrected seed windows in ``measurements.intensity``).
         ref_coords : array-like or nested list, optional
             If ``centers`` is omitted, refine these approximate coordinates
             before integration, without allocating a second scan of centers.
-        method : {'CoM', 'gaussian', 'elliptical_gaussian'}, optional
-            Method for refining ``ref_coords``.
+        method : str, optional
+            Method for refining ``ref_coords``. For template or quality
+            options first call ``get_centers`` and supply its result.
         compute_resBg : bool, default False
             Subtract residual background using the area of each clipped window.
         residual_frac : float, default 0.9
@@ -7709,13 +7790,15 @@ class HyperData:
             a dense array or matching nested list of per-pattern arrays.
         """
         self._check_peak_axes('get_intensities')
+        if isinstance(centers, PeakMeasurements):
+            centers = centers._checked_centers(self.scan_shape, self.pattern_shape)
         infer = centers is None
         if infer and ref_coords is None:
             raise ValueError("ref_coords is required when centers is None.")
 
         def integrate(pattern, coords):
             if infer:
-                coords = _peak_centers_from_array(pattern, r, coords, method=method)
+                coords = _refine_centers(pattern, r, coords, method)
             if compute_resBg:
                 return self._spawn_reciprocal(pattern).get_intensities(
                     r=r, centers=coords, compute_resBg=True,
@@ -7745,6 +7828,8 @@ class HyperData:
         Additional keyword arguments go to ``ReciprocalSpace.get_residualBg``.
         """
         self._check_peak_axes('get_residualBg')
+        if isinstance(centers, PeakMeasurements):
+            centers = centers._checked_centers(self.scan_shape, self.pattern_shape)
         if centers is None:
             if ref_coords is None:
                 raise ValueError("Provide centers or ref_coords for background estimation.")
@@ -7799,7 +7884,8 @@ class HyperData:
                     outlier_bic_delta=0.0, *, output_frame='reciprocal',
                     match_radius=None, initial_rotation=None, initial_transform=None,
                     initial_translation=None, ambiguity_ratio=None,
-                    matching_iterations=5, progress=True, uncertainty=None):
+                    matching_iterations=5, progress=True, uncertainty=None,
+                    min_snr=None, min_fit_score=None, min_support=None, weighting=None):
         """
         Calculate strain and rotation maps from Bragg peak centers.
 
@@ -7840,11 +7926,14 @@ class HyperData:
 
         Parameters
         ----------
-        centers : ndarray or nested list, optional
+        centers : ndarray, nested list or PeakMeasurements, optional
             Measured peak centers in ``(Ky, Kx)`` order. Use
             ``(Ry, Rx, n_peaks, 2)`` for scans or ``(N, n_peaks, 2)``
             for stacks. A nested list or scan-shaped object array, e.g.
             ``PeakScanResult.coords``, may hold different peak counts.
+            Pass :class:`PeakMeasurements` directly to honor failed rows
+            and skipped positions before matching. This requires the original
+            scan and detector shapes and ``peak_units='pixels'``.
         ref_centers : ndarray or nested list, optional
             Global ``(n_ref_peaks, 2)`` coordinates or local references
             matching the scan layout of ``centers``. If omitted, only dense
@@ -7887,6 +7976,24 @@ class HyperData:
         r_CoM : float, optional
             Radius passed to ``get_centers`` when measured centers are not
             supplied.
+        min_snr : float, optional
+            With ``PeakMeasurements`` only. Exclude rows below this contrast
+            SNR or with unknown noise. This cannot reinstate a failed peak.
+        min_fit_score : float, optional
+            Exclude Gaussian-background or template fits below this explained
+            fraction (0 to 1). Requires ``PeakMeasurements``.
+        min_support : int, optional
+            Minimum connected pixels at half prominence. Requires ``PeakMeasurements``.
+        weighting : {None, 'intensity', 'inverse_variance'}, optional
+            With ``PeakMeasurements`` only. Default equal weights unless
+            ``intensity_array`` is supplied. Use positive net intensity, or
+            ``2 / (se_Ky**2 + se_Kx**2)`` with 'background_com',
+            'gaussian_background' or 'template'. Excludes unavailable weights
+            instead of falling back to equal weights. These weights are for
+            the measured centers only, assuming a fixed reference and one
+            scalar precision per peak. They are not a correction for bias
+            or a substitute for ``uncertainty='jackknife'``. Do not combine
+            with ``intensity_array``.
         intensity_array : ndarray or nested list, optional
             Optional peak weights. If supplied, weights are matched to measured
             peaks and used in the least-squares fit. Each local weight vector
@@ -8096,6 +8203,12 @@ class HyperData:
                 raise ValueError("center must be a finite coordinate pair (ky, kx).")
             return center_array
 
+        measurements = _strain_measurements(
+            centers, self.scan_shape, self.pattern_shape, peak_units,
+            min_snr, min_fit_score, min_support, weighting, intensity_array,
+        )
+        if measurements is not None:
+            centers = measurements.result.centers
         ref_centers_was_none = ref_centers is None
         if ref_centers is None and centers is None:
             raise ValueError("Either 'ref_centers' or 'centers' must be defined.")
@@ -8121,8 +8234,8 @@ class HyperData:
             raise ValueError("max_condition_number must be finite and > 1.")
 
         if intensity_percentile is not None:
-            if intensity_array is None:
-                raise ValueError("intensity_percentile requires intensity_array.")
+            if intensity_array is None and weighting != 'intensity':
+                raise ValueError("intensity_percentile requires intensity_array or weighting='intensity'.")
             try:
                 intensity_percentile = float(intensity_percentile)
             except (TypeError, ValueError):
@@ -8254,12 +8367,16 @@ class HyperData:
                 )
             if real_mask.dtype.kind != 'b':
                 raise TypeError('real_mask must be Boolean.')
+        if measurements is not None:
+            processed = measurements.result.processed_mask
+            real_mask = processed if real_mask is None else real_mask & processed
 
         if isinstance(center, str) and center == 'centroid':
             center_source = 'centers' if ref_centers_was_none else 'ref_centers'
             center_data = centers if ref_centers_was_none else ref_centers
             center = _mean_peak_coordinate(
                 center_data, output_shape if ref_centers_was_none else reference_shape, real_mask,
+                measurement_selection=measurements if ref_centers_was_none else None,
             )
         elif center is None and self.is_cepstral:
             center = self.cepstral_metadata['center_px']
@@ -8301,8 +8418,11 @@ class HyperData:
                     "No real-space positions remain for reference-center "
                     "inference after applying real_mask."
                 )
-            ref_centers = np.mean(centers, where=reference_mask[..., None, None],
-                                  axis=tuple(range(len(output_shape))), dtype=float)
+            if measurements is not None:
+                ref_centers = measurements.mean_reference(reference_mask)
+            else:
+                ref_centers = np.mean(centers, where=reference_mask[..., None, None],
+                                      axis=tuple(range(len(output_shape))), dtype=float)
 
         def _prepare_hint(value, trailing_shape, name):
             if value is None:
@@ -8389,13 +8509,18 @@ class HyperData:
         rows = tqdm(range(ydim), desc='Computing strain matrices') if progress else range(ydim)
         for i in rows:
             for j in range(xdim):
-                if real_mask is not None and not real_mask[i, j]:
-                    continue
                 out_idx = i if squeezed_scan else (i, j)
+                if real_mask is not None and not real_mask[out_idx]:
+                    continue
+                measured = centers[out_idx]
+                local_weights = intensity_array[out_idx] if weight_shape else intensity_array
+                if measurements is not None:
+                    measured, weights, selection_info = measurements.at(out_idx, details=return_transform)
+                    if weights is not None:
+                        local_weights = weights
                 peaks = _PeakSelection.prepare(
                     ref_centers[out_idx] if reference_shape else ref_centers,
-                    centers[out_idx],
-                    intensity_array[out_idx] if weight_shape else intensity_array,
+                    measured, local_weights,
                     ordered=match_peaks == 'ordered', percentile=intensity_percentile,
                     clip=intensity_clip,
                 )
@@ -8407,6 +8532,8 @@ class HyperData:
                     peak_units=peak_units, ambiguity_ratio=ambiguity_ratio, details=return_transform,
                 )
                 if return_transform:
+                    if measurements is not None:
+                        info.update(selection_info)
                     matching_information[out_idx] = info
                 fit_status[out_idx] = status
                 initial_match_counts[out_idx] = initial
@@ -8473,6 +8600,11 @@ class HyperData:
                 'matching_iterations': matching_iterations if match_peaks == 'iterative' else 1,
                 'matching_steps': matching_steps,
                 'matching_information': matching_information,
+                'measurement_method': measurements.result.method if measurements is not None else None,
+                'min_snr': min_snr,
+                'min_fit_score': min_fit_score,
+                'min_support': min_support,
+                'weighting': weighting,
                 'fit_status': fit_status,
                 'condition_numbers': condition_numbers,
                 'match_radius': match_radius,
@@ -10512,17 +10644,24 @@ class ReciprocalSpace:
             self.array, ky, kx, radius, method=method, plotSpot=plotSpot
         )
     
-    def get_centers(self, r, ref_coords, show=False, method='CoM'):
-        """
-        Refine reference-peak centers in this diffraction pattern.
+    def get_centers(self, r, ref_coords, show=False, method='CoM', *, return_details=False,
+                    iterations=1, max_shift=None, min_snr=None, noise_sigma=None, template=None,
+                    min_fit_score=None, min_support=None):
+        """Refine one Cartesian diffraction pattern in ``(Ky, Kx)`` pixels.
 
-        ``r`` may be a scalar or one radius per reference peak. ``method``
-        selects center of mass, axis-aligned Gaussian, or rotated elliptical
-        Gaussian fitting.
+        See :meth:`HyperData.get_centers` for radii, methods, background,
+        iterations, shift and SNR limits, and template conventions. With
+        ``return_details=True`` return a :class:`PeakMeasurements` table
+        without scan axes. ``show=True`` displays the refined spots.
         """
         if self.array.ndim != 2 or self.is_polar:
             raise ValueError("get_centers requires a 2D Cartesian pattern.")
-        return _peak_centers_from_array(self.array, r, ref_coords, method=method, show=show)
+        return _refine_centers(
+            self.array, r, ref_coords, method, show=show, return_details=return_details,
+            iterations=iterations, max_shift=max_shift, min_snr=min_snr,
+            noise_sigma=noise_sigma, template=template, min_fit_score=min_fit_score,
+            min_support=min_support,
+        )
 
     #TODO: enable functionality for 4-fold symmetry as well
     #TODO: automatically find the number of peaks on each order by looking at the 
@@ -10608,6 +10747,8 @@ class ReciprocalSpace:
     
         if self.is_polar or self.array.ndim != 2:
             raise ValueError("get_intensities requires a 2D Cartesian pattern.")
+        if isinstance(centers, PeakMeasurements):
+            centers = centers._checked_centers((), self.shape)
         array = self.array if _array is None else np.asarray(_array)
         if _array is not None:
             if array.shape != self.shape or array.ndim != 2 or array.dtype.kind not in 'biuf':
@@ -10678,6 +10819,8 @@ class ReciprocalSpace:
         
         if self.is_polar or self.array.ndim != 2:
             raise ValueError("get_residualBg requires a 2D Cartesian pattern.")
+        if isinstance(centers, PeakMeasurements):
+            centers = centers._checked_centers((), self.shape)
         if bg_method not in ('rings', 'rings_mean', 'grimms_ring'):
             raise ValueError("bg_method must be 'rings', 'rings_mean', or 'grimms_ring'.")
         centers = _peak_pixels(centers)

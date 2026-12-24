@@ -208,6 +208,7 @@ class HyperPeakFastPathTests(unittest.TestCase):
 
     def test_gaussian_fitters_keep_yx_order_and_use_selected_model(self):
         dp = fd.ReciprocalSpace(np.ones((21, 21)))
+        dp.array[10, 12] = 9  # Constant apertures are rejected before dispatch.
         with patch.object(fd, "fit_gaussian_2d", return_value=(2.5, 4.5)) as fit:
             center = dp.get_spotCenter(10, 12, 3, method="gaussian")
         fit.assert_called_once()

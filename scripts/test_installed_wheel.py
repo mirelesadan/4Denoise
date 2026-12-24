@@ -42,6 +42,7 @@ MODULE_NAMES = (
     "fourdenoise_io",
     "fourdenoise_sources",
     "fourdenoise_peaks",
+    "fourdenoise_localization",
     "fourdenoise_detectors",
     "fourdenoise_rosetta",
     "abTEM_helpers",

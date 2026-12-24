@@ -122,6 +122,18 @@ the schema. Zero counts can mean either no detections or an excluded location;
 inspect `processed_mask`. Symmetry-generated rows have NaN measured scores
 and intensities by design, not fabricated observations.
 
+## An Excellent Strain Fit Looks Implausible
+
+Check the input spots before tuning the fit. Use
+`get_centers(..., method="background_com", return_details=True)`,
+then `spots.plot_diagnostics()` and `spots.plot_spot(data, 0, index=(i, j))`.
+A positive raw centroid is not proof of a reflection. Noise, a wrong
+reference and isolated hot pixels can all produce plausible fits.
+Compare `min_snr` and `min_support` on controls and examine rejected
+rows. `weighting="inverse_variance"` requires a method with center
+errors and does not fix misindexing. See
+[measurement reliability](guides/peaks-and-strain.md#measure-peak-reliability).
+
 ## An Unfolded Result Changes Shape
 
 Full-shape traversals retain all scan positions. Hilbert, Morton, Peano,

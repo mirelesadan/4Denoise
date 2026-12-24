@@ -76,6 +76,9 @@ Analysis results
 .. autoclass:: fourdenoise.PeakDiagnostics
    :members: scan_shape, processed_mask, load, show
 
+.. autoclass:: fourdenoise.PeakMeasurements
+   :members: scan_shape, valid_mask, plot_diagnostics, plot_spot
+
 ``PeakDetectionResult`` describes one pattern's detections. ``PeakScanResult``
 contains scan-indexed ragged arrays and optional integrated intensities;
 it is not itself a :class:`fourdenoise.RealSpace` image. A file produced by

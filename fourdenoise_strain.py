@@ -7,7 +7,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
 
-def _mean_peak_coordinate(data, scan_shape, mask):
+def _mean_peak_coordinate(data, scan_shape, mask, *, measurement_selection=None):
     """Compute the legacy finite-row centroid without stacking a second scan."""
     if not scan_shape:
         peaks, finite = _valid_peaks(data, 'ref_centers')
@@ -18,7 +18,8 @@ def _mean_peak_coordinate(data, scan_shape, mask):
     for index in np.ndindex(scan_shape):
         if mask is not None and not mask[index]:
             continue
-        peaks, finite = _valid_peaks(data[index], 'centers')
+        local = data[index] if measurement_selection is None else measurement_selection.at(index)[0]
+        peaks, finite = _valid_peaks(local, 'centers')
         total += peaks[finite].sum(axis=0)
         count += len(finite)
     if count == 0:

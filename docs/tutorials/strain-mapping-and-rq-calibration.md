@@ -19,6 +19,8 @@ calibration from a hexagon or use an arbitrary 90-degree component swap.
 ## What You Will Learn
 
 - Supply global or per-pattern references and variable-length measured peaks.
+- Compare equal and [inverse-variance weights](../guides/peaks-and-strain.md#carry-reliability-into-strain)
+  using a separate fit from the original synthetic detector pixels.
 - Reassign neighbors after fitting with `match_peaks="iterative"`. Allow
   missing/extra peaks and measured-intensity weights, retaining invalid fits.
 - Reuse alignment beam-center metadata without confusing it with R/Q orientation.
@@ -59,6 +61,11 @@ cell with a file, array, or existing `HyperData`, measured peaks, and a justifie
 reference. Global `(n_ref, 2)` and local nested `[Ry][Rx]` references are
 supported. Peak collections must use the selected input's geometry and stated
 units. Optional intensity vectors must follow the measured peak order.
+
+The optional `run_pixel_fit` example is disabled by default for external
+data. It assumes one shared **pixel** reference and small shifts from
+known seed identities. Do not use the ordered fit on independently sorted
+peak detections.
 
 External data receives no synthetic peaks, beam center, artificial scan mask,
 or R/Q orientation. The lesson requires either current beam metadata or an

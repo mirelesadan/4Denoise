@@ -72,10 +72,8 @@ def _peak_layout(value, name, scan_shape=None, *, allow_shared=True):
     return data, shape
 
 
-def _map_peak_tables(array, coordinates, name, operation, *, refine, real_mask,
-                     progress, description):
-    """Apply one per-pattern operation to common, dense or ragged pixel tables."""
-    scan_shape = array.shape[:-2]
+def _peak_table_plan(scan_shape, coordinates, name, real_mask):
+    """Validate scan geometry and decide whether to retain per-pattern tables."""
     if real_mask is not None:
         if len(scan_shape) != 2:
             raise ValueError("real_mask is only supported for 4D datasets.")
@@ -89,6 +87,14 @@ def _map_peak_tables(array, coordinates, name, operation, *, refine, real_mask,
     # Keep the nested-list API even when a particular scan happens to have
     # the same number of peaks everywhere. A shared list of pairs is dense.
     ragged = bool(layout) and (tables.dtype == object or isinstance(coordinates, list))
+    return tables, layout, ragged, real_mask
+
+
+def _map_peak_tables(array, coordinates, name, operation, *, refine, real_mask,
+                     progress, description):
+    """Apply one per-pattern operation to common, dense or ragged pixel tables."""
+    scan_shape = array.shape[:-2]
+    tables, layout, ragged, real_mask = _peak_table_plan(scan_shape, coordinates, name, real_mask)
     tail = (2,) if refine else ()
     if ragged:
         result = np.empty(scan_shape, dtype=object)

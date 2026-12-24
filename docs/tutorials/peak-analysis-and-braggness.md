@@ -20,6 +20,8 @@ Core dependencies and an IPython kernel suffice; no microscope file is needed.
   intensities aligned within each pattern.
 - Refine subpixel centers, audit a raw circular-window sum, and explicitly
   request a local-background correction.
+- Inspect [measurement reliability](../guides/peaks-and-strain.md#measure-peak-reliability)
+  with a contrast SNR map, connected pixel counts and a single-spot overlay.
 - Compare thresholds on weak-spot and diffuse patterns, including false
   detections and missed peaks rather than only ideal overlays.
 - Check localization against registered reference coordinates when available.
@@ -43,10 +45,15 @@ Its `coords[i, j]` contains integer `(n_peaks, 2)` positions in absolute
 with the overlays before refining spots. Symmetry repair is disabled. Raw
 window sums at integer detections can differ from sums at refined positions.
 
-The default in-memory call returns lists, and `return_details=True` returns
+The default in-memory `get_peaks` call returns lists, and `return_details=True` returns
 lists of individual `PeakDetectionResult` objects. The source API returns a
 `PeakScanResult` directly or writes its own numeric peak file. Use the latter
 for large collections instead of materializing all rows.
+
+At the refinement stage, `get_centers(..., return_details=True)` instead
+returns `PeakMeasurements`. Pass the full pixel-space detection result
+to preserve skipped and symmetry-generated rows, then inspect
+`measurements.status[i, j]` before using its coordinates.
 
 ## Independent Measurements
 

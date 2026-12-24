@@ -50,8 +50,10 @@ counts = data.get_intensities(3, centers=refined, progress=False)
 counts_only = data.get_intensities(3, ref_coords=peaks.coords, progress=False)
 ```
 
-A zero-mass center-of-mass window returns NaN coordinates, not the upper
-left pixel. Non-finite centers retain their row and yield NaN intensities.
+An exactly flat aperture (even on a bright background) or a zero-mass
+centroid returns NaN coordinates, not the seed or the upper left pixel.
+Detector padding cannot manufacture contrast. Non-finite centers retain
+their row and yield NaN intensities.
 An explicitly skipped `real_mask` location retains zero placeholders;
 use the mask to distinguish those entries from actual measurements.
 
@@ -59,6 +61,173 @@ The [streaming tutorial](../getting-started/streaming.md) runs the independent
 detector on the included mini dataset and writes a numeric peak file. This is
 separate from reference-based center refinement: no shared reference or
 fixed peak count is assumed.
+
+## Measure Peak Reliability
+
+Start with one question: **is there evidence of a spot where I put this
+seed?** A good strain residual cannot answer it. A missing reflection,
+a wrong seed, a hot pixel and a broad spot on a bright background can all
+give a plausible centroid.
+
+For a fixed list of detector-pixel seeds, keep the original indices even
+when a measurement fails. The following example continues from
+`reference_peaks` above. Work with a representative region first.
+
+```python
+import numpy as np
+
+spots = data.get_centers(
+    r=5, ref_coords=reference_peaks,
+    method="background_com", return_details=True, progress=False,
+)
+spots.plot_diagnostics()
+ij = (0, 0)  # (Ry, Rx); use one integer for a stack
+if len(spots.status[ij]):
+    k = 0
+    print(spots.status[ij][k], spots.snr[ij][k], spots.center_se_px[ij][k])
+    spots.plot_spot(data, k, index=ij)
+```
+
+The solid circle is the signal disk; the dashed circle marks the outside
+of the background ring. The plus sign marks the seed. A circle around
+the refined point appears only on success. Inspect failures and successful
+fits. This is a view of the original pixels, not a new fit. On one
+`ReciprocalSpace` use `dp.get_centers(..., return_details=True)` and
+`spots.plot_spot(dp, k)` without a scan index.
+
+Refinement runs on `HyperData` or `ReciprocalSpace`, not an open source.
+For a large file, work on one matching scan region at a time. Detailed
+results store measurements per seed, not the diffraction patterns.
+For independent detections, use `ref_coords=peaks` with the complete
+pixel-space `PeakScanResult`, not just `peaks.coords`. This preserves
+the processed mask and skips symmetry repairs. The detector finds candidate
+positions; the refiner measures those positions. It does not match peaks
+between patterns. Passing calibrated offsets as raw seeds is incorrect.
+For a ragged scan, index the pattern first, then the local peak number.
+
+### Choose the estimator
+
+| `method` | Good starting point | Important limitation |
+|---|---|---|
+| `"CoM"` (default) | Quick coordinate-only checks with negligible background. | Raw counts pull positions toward the aperture center. No center SE. |
+| `"background_com"` | Isolated, not necessarily Gaussian spots on a locally flat background. | Signed excess over a ring median; a gradient or neighbor can shift the centroid. |
+| `"gaussian_background"` | Compact spots with a sloping background. | Fits two positive axis-aligned widths, amplitude, center and a plane. Not a model of arbitrary disks. |
+| `"template"` | A reproducible non-Gaussian shape. | Supply an odd-sized, finite 2D `template`. Its geometric midpoint defines the origin. A mismatched shape biases the result. |
+| `"gaussian"`, `"elliptical_gaussian"` | Repeating the original masked fits. | These include zero-filled corners. No center SE. |
+
+Template fitting varies subpixel position, a positive amplitude and a
+background plane; it interpolates the **template**, not the scan. Pick a
+representative isolated patch, with its feature centered and a clean border.
+The new Gaussian and template fits use only measured disk pixels.
+`iterations=3` permits up to three recentered passes. The default is one.
+Movement is always bounded relative to the original seed by the smaller
+of `max_shift` and `r`. Choose a bound below half the spacing of nearby
+spots when possible. More passes can pull a centroid toward a neighbor.
+
+### Read the measurements
+
+All lengths below are in detector pixels. A single radius or a radius
+per seed is accepted. The measurements describe the **original seed
+disk**, even after recentering. The background ring is disjoint:
+`r < distance <= r + max(2, r/2)`. Both regions stop at detector edges.
+At least eight finite ring pixels are required. A nonfinite disk pixel
+invalidates the row.
+
+- `background` is the ring median; `intensity` sums the signed disk
+  excess above that median. In contrast, `data.get_intensities(r=5,
+  centers=spots)` integrates a new disk at the **refined** position
+  without subtracting a background by default.
+- `snr = (disk_mean - ring_mean) / (noise_sigma * sqrt(1/n + 1/m))`,
+  for `n` disk pixels and `m` finite ring pixels. The means account
+  for sparse bright events in both regions. A positive median-subtracted
+  sum need not mean the disk is brighter than the ring. `noise_sigma`
+  is the sample SD of the ring or a supplied positive per-pixel SD in
+  intensity units. A constant ring gives unknown noise, not infinite SNR.
+- `prominence` is the brightest pixel minus the background. `width_px`
+  is the per-axis RMS spread of positive excess around its centroid, not
+  a fitted Gaussian width. `support_pixels` counts the 8-connected
+  half-prominence region around the brightest disk pixel. `bright_regions`
+  counts separate islands at that level. Multiple islands merit inspection.
+- `displacement_px` is the signed `(Ky, Kx)` shift. `fit_score` for
+  Gaussian-background and template fits is one minus the ratio of
+  residual sums of squares for the spot-plus-plane versus plane alone
+  in the final window. A high score is not proof of the correct identity.
+
+The default coordinate-only calls keep the fast raw estimator and masked
+zero placeholders. Requesting details, quality controls or a new estimator
+also checks the ring and requires positive net signal and disk-to-ring
+contrast. No universal SNR or shape cutoff is imposed. `valid_mask` marks
+successful rows after the requested checks; it is not a probability.
+`processed_mask` separates skipped patterns from evaluated empty tables.
+`status` preserves why a row was not used:
+
+| Status | Action |
+|---|---|
+| `masked`, `synthetic` | Not a measurement. Check scan masks and symmetry settings. |
+| `invalid_seed`, `outside`, `empty_aperture` | Check absolute coordinates, detector shape and radius. |
+| `nonfinite`, `insufficient_ring` | Inspect missing pixels and background coverage. |
+| `flat`, `no_signal`, `low_snr`, `noise_unknown` | Check disk and ring, including contamination, before changing thresholds. |
+| `low_support`, `poor_fit` | Inspect detector spikes, split spots and model mismatch. |
+| `coincident` | Two accepted centers converged within 0.001 px. Neither is counted. Check seed identities and total-shift limits. |
+| `shift_limit`, `fit_boundary`, `too_few_pixels` | Revisit the seed, window size and neighboring spots. |
+| `fit_failed`, `singular_fit`, `imprecise` | The local fit failed or a coordinate SE reached the aperture radius. Inspect the pixels rather than filling the gap with the seed. |
+
+### Carry reliability into strain
+
+For the shared, ordered list above, keep the same reference while varying
+the screen. Use a scientifically justified reference for quantitative
+work: the example mean-pattern seeds are integer positions, not a certified
+unstrained lattice. Prefer `match_peaks="auto"` for independently ordered
+detections. See [Tutorial 6](../tutorials/strain-mapping-and-rq-calibration.md)
+for the comparison on synthetic images with known strain.
+
+Inspect close pairs directly. Two overlapping spots can look like one
+excellent fit with a small standard error but a biased center. A single
+bright region, a high fit score or a small residual cannot rule out an
+unresolved doublet. The coincidence guard only catches duplicate fitted
+positions, not this broader failure mode.
+
+```python
+options = dict(
+    centers=spots, ref_centers=reference_peaks, match_peaks="ordered",
+    min_snr=5, return_transform=True, progress=False,
+)
+equal = data.get_strains(**options)
+fit = data.get_strains(**options, weighting="inverse_variance", uncertainty="jackknife")
+details = fit.diagnostics["matching_information"][ij]
+if details is not None:
+    print(details["measurement_status"])
+    print("Excluded before matching:", details["measurement_rejected_indices"])
+    print("Used in fit:", details.get("inlier_measured_indices", []))
+```
+
+Apply `min_snr`, `min_support` and, for the two fitted models,
+`min_fit_score` at either stage. Screening in `get_strains` lets you
+compare cutoffs without repeating localization; screening at refinement
+can avoid expensive fits but cannot subsequently recover rejected rows.
+Start with blank regions and known bright spots. A value of 5 is an
+example, not a calibrated significance level. A hot pixel can have high
+SNR: try `min_support=2` **only** if real spots span several pixels.
+
+Default fitting gives equal weight to retained pairs. `weighting="intensity"`
+uses positive net intensity. `weighting="inverse_variance"` uses one
+weight per peak, `2 / (se_Ky**2 + se_Kx**2)`. Unavailable weights exclude
+the row. Neither option combines with an explicit `intensity_array`.
+Peak weights apply to measured positions; the reference is treated as
+fixed. Compare retained counts and positions as well as map values.
+Weighted and unweighted residuals use different objectives.
+
+`center_se_px` estimates random position uncertainty **conditional on**
+the fitted spot and window. The corrected centroid uses first-order
+propagation of independent, equal-variance noise including the common
+ring-median error. The two fitted models use the larger per-axis estimate
+from the local noise and the fitted Jacobian or leverage-corrected
+residuals (HC3). These are approximations, not detector calibration.
+Correlated pixels, beam damage, truncation, overlap, background gradients
+and a wrong model can all introduce bias. Raw CoM and the older Gaussian
+models deliberately do not provide precision weights. The strain jackknife
+answers a different question: how much does the fitted strain change
+when one retained pair is omitted?
 
 ## Inspect a Scan of Detections
 
