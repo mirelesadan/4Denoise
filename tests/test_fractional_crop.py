@@ -163,8 +163,10 @@ class FractionalCropTests(unittest.TestCase):
         self.assertAlmostEqual(pattern.conv_factor, 0.4)
         self.assertEqual(hyper.real_units, data.real_units)
         self.assertEqual(hyper.real_origin, data.real_origin)
-        self.assertIsNone(hyper.center_beam_metadata)
-        self.assertIsNone(pattern.center_beam_metadata)
+        self.assertEqual(hyper.center_beam_metadata, pattern.center_beam_metadata)
+        # The first output sample is at (2.7, 5.1), with two input pixels per step.
+        np.testing.assert_allclose(hyper.center_beam_metadata['center_px'], (1.15, 0.95))
+        self.assertAlmostEqual(hyper.center_beam_metadata['radius_px'], 0.5)
 
     def test_full_frame_downsampling_matches_existing_anti_aliasing(self):
         image = ((self.y + self.x) % 2).astype(np.float32) * 100

@@ -25,7 +25,23 @@ denoised = data.denoise(
 )
 ```
 
-The result is refolded to the scan geometry. Its first filter axis follows
+For a disk-backed source, the supported operation is deliberately narrower:
+
+```python
+from fourdenoise import HyperData
+
+with HyperData.open("scan.h5") as source:
+    saved = source.denoise(
+        "median", window_size=(3, 3), destination="median.4denoise",
+        working_memory_mb=64,
+    )
+```
+
+This filters each pattern separately, including on a 3D source. It never
+uses adjacent scan frames as part of the window. Use the in-memory API
+for unfolding, full-volume filters, rank sweeps and TensorLy decompositions.
+
+The in-memory unfolded result is refolded to the scan geometry. Its first filter axis follows
 the chosen traversal, so neighboring stack elements are not always physical
 neighbors in a 2D scan. Use a full-shape traversal when every position must
 be included in denoising.
@@ -44,7 +60,21 @@ shape; denoising does not act on those excluded positions. Setting
 tensor. In resize mode, undo normally returns the resized shape; exact
 recovery of the original requires `preserve_original=True`, which stores a
 full original-tensor copy. Metadata reports retained storage as
-`preserved_values_nbytes`.
+`preserved_values_nbytes`. The undo record also describes the restored
+coordinate system, including any shifted crop origin, resampled spacing,
+detector center and R/Q calibration. Saving an unfolded result and reopening
+it preserves that information. Filtered values outside a non-preserved
+window cannot be reconstructed. Use `data.axis_names` to distinguish a
+stack of patterns from an unfolded stack of real-space images.
+
+For example, `domain="reciprocal"` produces `(Ky*Kx, Ry, Rx)`.
+You can still clip those values, including with a disk-backed source.
+Detector operations such as `get_dp`, `remove_bg`, and `resize` do not
+interpret the scan images as diffraction patterns. To work with detector
+frames, fold the full result first. `source.iter_chunks()` cannot return
+partial scan-image stacks as diffraction data; use `source.load()` and
+`unfold(undo=True)` when the full tensor fits in memory. Recalibrate after
+folding so the saved geometry does not replace your changes.
 
 ```python
 unfolded = data.unfold(

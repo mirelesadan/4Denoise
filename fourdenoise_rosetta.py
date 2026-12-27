@@ -7,7 +7,6 @@ storage coordinates; their zero is not assumed to be the direct-beam center.
 
 from collections.abc import Mapping
 from contextlib import contextmanager
-from copy import deepcopy
 from datetime import date, datetime
 import importlib
 import inspect
@@ -18,6 +17,11 @@ import warnings
 
 import numpy as np
 
+from fourdenoise_axes import (
+    _OrderedArray, _axis_names, _axis_permutation, _labeled_order,
+    _uniform_coordinate_step, _unit_description,
+)
+
 
 # Curate lazy-capable plugins rather than risk an eager-only reader ignoring lazy.
 _LAZY_READER_APIS = frozenset({
@@ -25,47 +29,6 @@ _LAZY_READER_APIS = frozenset({
     'rsciio.tia', 'rsciio.hspy', 'rsciio.mrc', 'rsciio.numpy',
     'rsciio.quantumdetector', 'rsciio.ripple', 'rsciio.tiff', 'rsciio.tvips',
 })
-_ROLE_NAMES = {
-    'ry': {'ry', 'scan_y', 'scan y', 'real_y', 'real y'},
-    'rx': {'rx', 'scan_x', 'scan x', 'real_x', 'real x'},
-    'ky': {'ky', 'k_y', 'qy', 'q_y', 'detector_y', 'detector y', 'reciprocal_y', 'reciprocal y'},
-    'kx': {'kx', 'k_x', 'qx', 'q_x', 'detector_x', 'detector x', 'reciprocal_x', 'reciprocal x'},
-    'y': {'y', 'height'}, 'x': {'x', 'width'},
-}
-_UNITS = {
-    'm': ('length', 1.0), 'meter': ('length', 1.0), 'metre': ('length', 1.0),
-    'mm': ('length', 1e-3), 'um': ('length', 1e-6),
-    '\u00b5m': ('length', 1e-6), '\u03bcm': ('length', 1e-6),
-    'nm': ('length', 1e-9), 'nanometer': ('length', 1e-9), 'nanometre': ('length', 1e-9),
-    'pm': ('length', 1e-12), 'angstrom': ('length', 1e-10),
-    'angstroms': ('length', 1e-10), '\u00e5': ('length', 1e-10),
-    'rad': ('angle', 1.0), 'radian': ('angle', 1.0),
-    'mrad': ('angle', 1e-3), 'milliradian': ('angle', 1e-3),
-    'deg': ('angle', np.pi / 180), 'degree': ('angle', np.pi / 180),
-    'degrees': ('angle', np.pi / 180),
-}
-
-
-def _unit_description(units):
-    """Recognize microscopy lengths, inverse lengths and angular pixel scales."""
-    if not isinstance(units, str):
-        return None
-    key = units.strip().lower().replace(' ', '').replace('\u2212', '-')
-    inverse = False
-    if key.startswith('1/'):
-        key, inverse = key[2:].strip('()'), True
-    elif key.endswith(('^-1', '**-1', '-1')):
-        for suffix in ('**-1', '^-1', '-1'):
-            if key.endswith(suffix):
-                key, inverse = key[:-len(suffix)].strip('()'), True
-                break
-    if key == 'a' and inverse:
-        key = 'angstrom'
-    description = _UNITS.get(key)
-    if description is None or (inverse and description[0] != 'length'):
-        return None
-    return ('inverse_length', 1 / description[1]) if inverse else description
-
 
 def _pack_reader_value(value, depth=0):
     """Archive metadata without pickle or unsafe HDF5 dictionary key names."""
@@ -180,40 +143,23 @@ def _axes_by_index(record, shape):
     return indexed
 
 
-def _name_matches(axis, role):
-    return str(axis.get('name', '')).strip().lower() in _ROLE_NAMES[role]
-
 
 def _resolve_axis_order(record, shape, axis_order):
     """Infer y/x only from explicit roles or navigation flags plus y/x labels."""
     axes = _axes_by_index(record, shape)
     ndim = len(shape)
     if axis_order is not None:
-        try:
-            order = tuple(axis_order)
-        except TypeError as exc:
-            raise ValueError('axis_order must be a permutation of source axis indices.') from exc
-        if len(order) != ndim or any(not isinstance(i, Integral) or isinstance(i, (bool, np.bool_)) for i in order):
-            raise ValueError(f'axis_order must contain {ndim} integer source axis indices.')
-        order = tuple(int(i) for i in order)
-        if set(order) != set(range(ndim)):
-            raise ValueError(f'axis_order must be a permutation of range({ndim}).')
+        return _axis_permutation(ndim, axis_order), axes
+    names = tuple(axes.get(i, {}).get('name') for i in range(ndim))
+    order = _labeled_order(names)
+    if order is not None:
         return order, axes
-    roles = ('ry', 'rx', 'ky', 'kx') if ndim == 4 else ('ky', 'kx')
-    matched = [[i for i, axis in axes.items() if _name_matches(axis, role)] for role in roles]
-    if all(len(items) == 1 for items in matched):
-        order = tuple(items[0] for items in matched)
-        if ndim == 3:
-            remaining = tuple(i for i in range(ndim) if i not in order)
-            order = remaining + order
-        if len(set(order)) == ndim:
-            return order, axes
     navigation = [i for i, axis in axes.items() if isinstance(axis.get('navigate'), (bool, np.bool_)) and axis['navigate']]
     signal = [i for i, axis in axes.items() if isinstance(axis.get('navigate'), (bool, np.bool_)) and not axis['navigate']]
     if len(navigation) == ndim - 2 and len(signal) == 2:
         def yx(group):
-            y = [i for i in group if _name_matches(axes[i], 'y')]
-            x = [i for i in group if _name_matches(axes[i], 'x')]
+            y = [i for i in group if str(axes[i].get('name')).strip().lower() in ('y', 'height')]
+            x = [i for i in group if str(axes[i].get('name')).strip().lower() in ('x', 'width')]
             return (y[0], x[0]) if len(y) == len(x) == 1 else None
         detector_order = yx(signal)
         scan_order = tuple(navigation) if ndim == 3 else yx(navigation)
@@ -233,12 +179,8 @@ def _uniform_axis(axis, size):
         return None
     if 'axis' in axis:
         values = np.asarray(axis['axis'])
-        if values.ndim != 1 or values.size != size or values.dtype.kind not in 'iuf' or not np.all(np.isfinite(values)):
-            return None
-        if size < 2:
-            return None
-        scale = float(values[1] - values[0])
-        if scale == 0 or not np.allclose(np.diff(values), scale, rtol=1e-7, atol=abs(scale) * 1e-9):
+        scale = _uniform_coordinate_step(values) if values.size == size else None
+        if scale is None:
             return None
         return scale, float(values[0]), axis.get('units')
     scale, offset = axis.get('scale'), axis.get('offset', 0.0)
@@ -378,7 +320,7 @@ def _close_reader_resources(records):
     return close
 
 
-class _RosettaArray:
+class _RosettaArray(_OrderedArray):
     """Basic-slice adapter that computes only requested lazy storage blocks."""
 
     def __init__(self, array, order):
@@ -386,31 +328,9 @@ class _RosettaArray:
             hasattr(array, '__dask_graph__') and callable(getattr(array, 'compute', None))
         ):
             raise NotImplementedError('RosettaSciIO returned an eager array despite lazy=True; no eager fallback is supported by HyperData.open.')
-        self._array = array
-        self._order = order
-        self.shape = tuple(int(array.shape[i]) for i in order)
-        self.dtype = np.dtype(array.dtype)
+        super().__init__(array, order)
         chunks = getattr(array, 'chunks', None)
         self.reader_chunk_nbytes = 0 if chunks is None else prod(max(axis) for axis in chunks) * self.dtype.itemsize
-
-    def __array__(self, *args, **kwargs):
-        raise TypeError('RosettaSciIO source arrays must be read through basic slices.')
-
-    def __getitem__(self, selection):
-        if not isinstance(selection, tuple) or len(selection) != len(self.shape) or any(
-            not isinstance(item, (slice, Integral)) or isinstance(item, (bool, np.bool_)) for item in selection
-        ):
-            raise TypeError('RosettaSciIO source reads require one basic integer/slice per axis.')
-        raw_selection = [None] * len(selection)
-        for axis, item in zip(self._order, selection):
-            raw_selection[axis] = item
-        block = self._array[tuple(raw_selection)]
-        if hasattr(block, 'compute'):
-            block = block.compute(scheduler='synchronous')
-        remaining_raw_axes = [i for i, item in enumerate(raw_selection) if isinstance(item, slice)]
-        remaining_target_axes = [i for i, item in zip(self._order, selection) if isinstance(item, slice)]
-        permutation = tuple(remaining_raw_axes.index(i) for i in remaining_target_axes)
-        return np.transpose(block, permutation)
 
 
 @contextmanager
@@ -444,6 +364,9 @@ def _open_rosetta_data(path, *, reader=None, dataset=None, axis_order=None, read
             'reader': plugin['api'], 'reader_version': str(rsciio.__version__),
             'dataset_index': index, 'acquisition_name': record.get('metadata', {}).get('General', {}).get('title', ''),
             'source_shape': tuple(raw.shape), 'axis_order': order,
+            'axis_names': tuple(axes.get(i, {}).get('name') for i in range(len(order))),
+            'effective_axes': _axis_names(len(order)),
+            'axis_order_source': 'explicit' if axis_order is not None else 'reader axes',
             'calibration_notes': notes,
             'detector_coordinate_policy': (
                 'Only detector pixel-size magnitude is imported. Original offsets/signs remain '

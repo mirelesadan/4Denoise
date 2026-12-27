@@ -23,11 +23,13 @@ python -c "from fourdenoise import HyperData; print(HyperData.__name__)"
 ```
 
 For a pip-only setup, use `python -m pip install -e ".[notebook]"` in a
-Python 3.10+ environment. Microscopy readers beyond native NumPy/HDF5 are
+Python 3.10+ environment. NumPy, HDF5, tagged py4DSTEM DataCubes, raw
+and MATLAB files have native loaders. Additional microscopy readers are
 optional via `python -m pip install -e ".[rosetta]"`. The study's simulation
 workflow additionally needs
 `python -m pip install -e ".[simulation]"`; BM3D/BM4D support is optional via
-`.[bm]`. An editable install uses the current local source when you edit it.
+`.[bm]`. After an update that adds modules, rerun the editable install in
+the environment used by your notebook, then restart its kernel.
 
 ## Quick Example
 
@@ -52,11 +54,16 @@ Jupyter kernel with `jupyter lab`.
 
 ## Larger Datasets
 
-`HyperData(path)` loads the complete dataset into RAM. Use a read-only source
-when diffraction pixels should stay on disk:
+`HyperData(path)` loads the complete dataset into RAM. Inspect the header
+first and use a read-only source when diffraction pixels should stay on disk:
 
 ```python
-with HyperData.open("mini_dataset_binned.npy") as source:
+from fourdenoise import HyperData
+
+path = "mini_dataset_binned.npy"
+info = HyperData.inspect(path)
+print(info["shape"], info["effective_axes"], info["nbytes"] / 2**20, "MiB")
+with HyperData.open(path) as source:
     image = source.virtual_image(
         annulus=(37, 50), detector_units="pixels",
         working_memory_mb=64, show=False,
@@ -65,9 +72,10 @@ with HyperData.open("mini_dataset_binned.npy") as source:
 image.show()  # The compact RealSpace result survives source closure.
 ```
 
-Sources support bounded reductions, virtual images, independent peak
-detection, and selected transforms written directly to disk. They do not make
-every analysis method lazy; global tensor denoising remains in memory.
+Sources support bounded reductions, virtual images, Braggness and independent
+peak detection. Alignment, polar conversion, intensity scaling, rotation and
+individual 2D filters can write directly to disk. Global tensor decompositions
+still require in-memory data.
 See the [executable streaming tutorial](docs/getting-started/streaming.md)
 and [I/O guide](docs/guides/io-and-calibration.md) for supported backends,
 metadata, memory-budget limits, and the separate `PeakScanResult` file format.

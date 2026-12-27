@@ -80,11 +80,10 @@ class MetadataLifecycleTests(unittest.TestCase):
         self.assertIsNone(
             self.data.resize((8, 16), domain='reciprocal').center_beam_metadata
         )
-        self.assertIsNone(
-            self.data.crop(
-                kylim=(1.5, 14.5), reciprocal_limit_units='pixels',
-            ).center_beam_metadata
-        )
+        cropped = self.data.crop(kylim=(1.5, 14.5), reciprocal_limit_units='pixels')
+        self.assertEqual(cropped.center_beam_metadata['shape'], (13, 16))
+        np.testing.assert_allclose(cropped.center_beam_metadata['center_px'], (6.0, 8.0))
+        self.assertEqual(cropped.center_beam_metadata['radius_px'], 1.5)
 
     def test_reciprocalspace_crop_updates_beam(self):
         dp = self.data.get_dp(0, 0)
@@ -98,6 +97,37 @@ class MetadataLifecycleTests(unittest.TestCase):
         self.assertEqual(stacked.center_beam_metadata, self.data.center_beam_metadata)
         self.assertIsNone(self.data.reshape(2, 3, 8, 32).center_beam_metadata)
         self.assertIsNone(self.data.swap_domains().center_beam_metadata)
+
+    def test_reshape_keeps_only_compatible_axes_and_does_not_lose_traversal(self):
+        data = self.data.set_real_scale('nm', .25, real_origin=(2, 5))
+        grid = data.reshape(3, 2, 16, 16)
+        self.assertIsNone(grid.real_conv_factor)
+        self.assertEqual(grid.real_origin, (0., 0.))
+        self.assertEqual(grid.reciprocal_units, 'mrad')
+        polar = data.to_polar(output_shape=(8, 32), progress=False)
+        stack = polar.reshape(-1, 8, 32)
+        self.assertEqual(stack.axis_names, ('N', 'Kr', 'Ktheta'))
+        self.assertEqual(stack.reshape(*polar.shape).real_origin, (2, 5))
+        raw = polar.reshape(2, 3, 16, 16)
+        self.assertIsNone(raw.polar_metadata)
+        self.assertIsNone(raw.reciprocal_units)
+        self.assertIsNone(raw.reciprocal_conv_factor)
+        self.assertIsNone(raw.center_beam_metadata)
+        for invalid in (polar, stack, data.get_ewpc()):
+            with self.assertRaisesRegex(ValueError, 'Cartesian 4D'):
+                invalid.swap_domains()
+        with self.assertRaisesRegex(TypeError, 'integer'):
+            data.reshape(6.5, 16, 16)
+        unfolded = data.unfold(method='serpentine')
+        same = unfolded.reshape(-1, 16, 16)
+        np.testing.assert_array_equal(same.unfold(undo=True).array, data.array)
+        with self.assertRaisesRegex(ValueError, 'undo'):
+            unfolded.reshape(data.shape)
+        np.testing.assert_array_equal(unfolded.reshape(data.shape, return_array=True),
+                                      unfolded.array.reshape(data.shape))
+        data.array = np.ones((2, 3, 7, 11))
+        self.assertIsNone(data.reciprocal_conv_factor)
+        self.assertIsNone(data.reciprocal_units)
 
     def test_value_only_changes_retain_unfold_undo(self):
         original = self.data.array[:2, :2, :4, :4]

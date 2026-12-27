@@ -17,6 +17,24 @@ Activate the intended environment and run `python -m pip install -e .`
 from this repository. Select the matching Jupyter kernel, then restart it
 to reload edited source code.
 
+An older editable install can find `fourdenoise.py` but miss newly added
+modules such as `fourdenoise_axes`. If importing fails, check the paths
+**before** importing anything from the package:
+
+```python
+import importlib.util
+import sys
+
+print(sys.executable)
+for name in ("fourdenoise", "fourdenoise_axes", "fourdenoise_sources"):
+    spec = importlib.util.find_spec(name)
+    print(name, spec.origin if spec else "not found")
+```
+
+The three files should come from the same checkout, or the same installed
+package directory. Test from outside the repository as well: a notebook
+beside the source files can mask a stale editable installation.
+
 ## A Raw File Has the Wrong Shape
 
 Binary `.raw` data does not describe its own dimensions or byte order.
@@ -27,6 +45,8 @@ not clip values below one or repair NaNs unless requested.
 
 ## An HDF5 File Has Multiple Datasets
 
+Call `HyperData.inspect(path, print_info=True)` first. An ambiguous native
+HDF5 file returns `candidates` with dataset paths, shapes and dtypes.
 Pass `hdf5_dataset="/path/to/array"` to select the intended numeric data.
 For a multi-gigabyte file, use `HyperData.open_hdf5(...)` and
 the format-independent `HyperData.open(...)` rather than an eager
@@ -53,6 +73,12 @@ before assuming a vendor acquisition has been validated.
 Native HDF5 uses `hdf5_dataset="/entry/data"`. Rosetta uses `dataset` with
 the original result-list index or a unique title; thumbnails are not
 renumbered away. Error messages list the alternatives.
+
+Check `info = HyperData.inspect(path)` and compare `info["stored_axes"]`,
+`info["effective_axes"]` and `info["axis_order"]`. A tagged py4DSTEM cube
+may already be transposed to `(Ry, Rx, Ky, Kx)`. Remove any duplicated manual
+transpose from older notebooks. A square pattern can hide this error:
+check a known asymmetric peak and a non-diagonal scan position.
 
 An unlabeled array does not establish physical y/x order. Confirm the stored
 layout before giving `axis_order`, whose entries list original axes in target
@@ -96,6 +122,33 @@ the schema. Zero counts can mean either no detections or an excluded location;
 inspect `processed_mask`. Symmetry-generated rows have NaN measured scores
 and intensities by design, not fabricated observations.
 
+## An Excellent Strain Fit Looks Implausible
+
+Check the input spots before tuning the fit. Use
+`get_centers(..., method="background_com", return_details=True)`,
+then `spots.plot_diagnostics()` and `spots.plot_spot(data, 0, index=(i, j))`.
+A positive raw centroid is not proof of a reflection. Noise, a wrong
+reference and isolated hot pixels can all produce plausible fits.
+Compare `min_snr` and `min_support` on controls and examine rejected
+rows. `weighting="inverse_variance"` requires a method with center
+errors and does not fix misindexing. See
+[measurement reliability](guides/peaks-and-strain.md#measure-peak-reliability).
+
+If a bright sector moves inside a resolved circular disk, compare the
+centroid against [a fitted rim](guides/peaks-and-strain.md#track-a-circular-disk)
+with `method="disk_edge"`. Use a window larger than the disk, inspect the
+background ring and compare the same accepted reflections. A rejected
+disk is missing data, not a zero displacement.
+
+If two seeds converge on one bright spot, inspect a
+[joint fit](guides/peaks-and-strain.md#fit-overlapping-spots-together)
+instead of assuming that both are real. If one pair might be steering
+the entire fit, try [predictive error](guides/peaks-and-strain.md#check-predictive-error)
+without rejection first. `prediction_status` distinguishes a successful
+prediction from insufficient pairs or an unstable deletion. Check
+`quality_mask(max_prediction_score=...)` after explicit rejection:
+the fit can be valid even when its remaining errors exceed tolerance.
+
 ## An Unfolded Result Changes Shape
 
 Full-shape traversals retain all scan positions. Hilbert, Morton, Peano,
@@ -104,6 +157,32 @@ resize first. Check the emitted warning and `unfold_metadata`. With
 `preserve_excess=True`, excluded values are retained for exact undo but
 were not included in denoising. With `preserve_excess=False`, undo returns
 only the cropped geometry. See [denoising and unfolding](guides/denoising-and-unfolding.md).
+
+## Strain Changes Sign When the Reference Moves
+
+Compare the same peaks with `data.reference_sensitivity(centers, masks)`.
+Use `compare("exx")` to distinguish a nearly uniform change in zero from
+spatial changes after subtracting that offset. Check the contributing
+positions, phase, orientation, support and any changes in peak pairing.
+The brightest annulus need not be unstrained. Do not rotate the basis
+or silently recenter the maps to force agreement. See the
+[mini scan example](guides/peaks-and-strain.md#reproduce-a-reference-shift).
+
+## Valid Strain Has Missing Uncertainty
+
+A finite fit need not support an error estimate. Inspect
+`result.uncertainty_status`: `masked` and `no_fit` are not measured zeros.
+For Monte Carlo, `missing_center_se` means a retained coordinate has no
+usable error. Use a suitable measurement model or supply errors in peak
+units. `missing_reference` can mean missing contributor errors or too
+few observations for one reflection in a bootstrap draw. Inspect
+`reference.counts` and the selected region. When using `bootstrap_groups`,
+each reflection needs support from different groups, not just several
+positions on one line. `invalid_refit` means a
+replicate was singular, reflected or poorly conditioned. Do not filter
+failed draws to force a small error. The jackknife also needs enough
+independent directions after every deletion. See
+[measurement errors](guides/peaks-and-strain.md#propagate-measurement-errors).
 
 ## A Large Workflow Exhausts Memory
 

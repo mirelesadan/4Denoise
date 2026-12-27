@@ -92,6 +92,26 @@ class SourcePeakTests(unittest.TestCase):
                 if getattr(actual, name) is not None:
                     np.testing.assert_allclose(getattr(actual, name)[index], getattr(expected, name)[index], equal_nan=True)
 
+    def test_ragged_pixel_results_feed_in_memory_refinement_without_conversion(self):
+        with self.open(self.saved) as source:
+            result = source.get_peaks(**self.options, intensity_radius=2.5, progress=False)
+        for data, coords in [
+                (self.data, result.coords),
+                (fd.HyperData(self.values.reshape(-1, *self.shape)), result.coords.ravel())]:
+            refined = data.get_centers(2.5, coords, progress=False)
+            values = data.get_intensities(2.5, centers=coords, progress=False)
+            integrated = data.get_intensities(2.5, ref_coords=coords, progress=False)
+            for index in np.ndindex(coords.shape):
+                expected = fd.ReciprocalSpace(data.array[index])
+                def entry(table):
+                    for i in index:
+                        table = table[i]
+                    return table
+                np.testing.assert_array_equal(entry(refined), expected.get_centers(2.5, coords[index]))
+                np.testing.assert_allclose(entry(values), result.intensities.reshape(coords.shape)[index])
+                np.testing.assert_allclose(entry(integrated), expected.get_intensities(
+                    2.5, centers=entry(refined)))
+
     def test_native_backends_match_eager_positions_scores_and_integrals(self):
         for path in (self.npy, self.h5, self.saved):
             with self.subTest(path=path.suffix), self.open(path) as source:
@@ -117,6 +137,23 @@ class SourcePeakTests(unittest.TestCase):
             self.assertEqual(result.metadata['source_metadata']['real_origin'], (4, 5))
             result.coords[0, 0][0, 0] = 99
             np.testing.assert_array_equal(np.load(self.npy), self.values)
+
+    def test_reordered_detector_and_scan_axes_keep_peak_table_indices(self):
+        swapped = self.folder / 'swapped.h5'
+        with h5py.File(swapped, 'w') as file:
+            dataset = file.create_dataset('patterns', data=self.values.transpose(1, 0, 3, 2))
+            for dim, name in zip(dataset.dims, ('Rx', 'Ry', 'Qx', 'Qy')):
+                dim.label = name
+        with self.open(self.npy) as source:
+            expected = source.get_peaks(**self.options, intensity_radius=2, progress=False)
+        with self.open(swapped) as source:
+            source.get_peaks(**self.options, intensity_radius=2, chunk_size=2,
+                             destination=self.output, progress=False)
+        actual = fd.PeakScanResult.load(self.output)
+        self.assertEqual(actual.metadata['detector_axes'], ('Ky', 'Kx'))
+        for index in np.ndindex(expected.scan_shape):
+            np.testing.assert_allclose(actual.coords[index], expected.coords[index])
+            np.testing.assert_allclose(actual.intensities[index], expected.intensities[index])
 
     def test_optional_intensity_absence_and_owned_copy(self):
         with self.open(self.saved) as source:
@@ -256,6 +293,27 @@ class SourcePeakTests(unittest.TestCase):
         result = fd.PeakScanResult.load(path)
         self.assertIsNone(result.intensities)
         self.assertEqual(result.scan_shape, (2, 3))
+        self.assertIsNone(fd.PeakDiagnostics.load(path).total_intensity)
+
+    def test_peak_writer_flushes_partial_blocks_and_oversized_rows(self):
+        # Keep selected positions on both sides of empty and skipped rows.
+        mask = np.array([[True, False, True], [True, True, True]])
+        writer = peaks_module._PeakTableWriter
+        with self.open(self.saved) as source:
+            options = dict(self.options, intensity_radius=2, real_mask=mask, coords_units='calibrated',
+                           progress=False, chunk_size=2)
+            expected = source.get_peaks(**options)
+            for capacity in (0, 1, 2, 4, 50):
+                with self.subTest(capacity=capacity), patch.object(
+                    peaks_module, '_PeakTableWriter', side_effect=lambda f, _: writer(f, capacity),
+                ):
+                    source.get_peaks(**options, destination=self.output, overwrite=True)
+                    actual = fd.PeakScanResult.load(self.output)
+                    self.assert_results_equal(actual, expected)
+                    with h5py.File(self.output, 'r') as file:
+                        counts = expected.peak_counts.ravel()
+                        np.testing.assert_array_equal(file['starts'][()].ravel(), np.cumsum(counts) - counts)
+                        self.assertEqual(len(file['coords']), int(counts.sum()))
 
     def test_empty_file_and_mask_roundtrip(self):
         with self.open(self.npy) as source:
@@ -264,6 +322,9 @@ class SourcePeakTests(unittest.TestCase):
         result = fd.PeakScanResult.load(path)
         self.assertEqual(result.peak_counts.sum(), 0)
         self.assertFalse(np.any(result.processed_mask))
+        fields = fd.PeakDiagnostics.load(path)
+        self.assertTrue(np.isnan(fields.observed_counts).all())
+        self.assertTrue((fields.status == 'skipped').all())
 
     def test_failure_is_indexed_atomic_and_does_not_close_source(self):
         values = self.values.copy()
@@ -280,7 +341,7 @@ class SourcePeakTests(unittest.TestCase):
     def test_write_failure_atomicity_and_source_aliases(self):
         self.output.write_bytes(b'preserve output')
         with self.open(self.saved) as source:
-            with patch.object(peaks_module, '_append_peak_entry', side_effect=RuntimeError('injected')):
+            with patch.object(peaks_module._PeakTableWriter, '_write', side_effect=RuntimeError('injected')):
                 with self.assertRaisesRegex(RuntimeError, 'injected'):
                     source.get_peaks(**self.options, destination=self.output, overwrite=True, progress=False)
             self.assertFalse(source.closed)
@@ -322,12 +383,14 @@ class SourcePeakTests(unittest.TestCase):
     def test_malformed_peak_files_rejected(self):
         with self.open(self.saved) as source:
             source.get_peaks(**self.options, destination=self.output, progress=False)
-        for name, value in (('format_version', '99'), ('scan_shape', (0, 3))):
+        for name, value in (('format_version', '99'), ('scan_shape', (0, 3)), ('has_intensities', True)):
             with h5py.File(self.output, 'r+') as file:
                 old = file.attrs[name]
                 file.attrs[name] = value
             with self.assertRaises(ValueError):
                 fd.PeakScanResult.load(self.output)
+            with self.assertRaises(ValueError):
+                fd.PeakDiagnostics.load(self.output)
             with h5py.File(self.output, 'r+') as file:
                 file.attrs[name] = old
         with h5py.File(self.output, 'r+') as file:

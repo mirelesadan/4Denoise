@@ -21,6 +21,7 @@ class _ScanRegion:
         self.source, self.ranges = source, ranges
         self.shape = tuple(b - a for a, b in ranges) + tuple(source.shape[-2:])
         self.dtype = source.dtype
+        self.fast_scan_axis = _fast_scan_axis(source)
 
     def __getitem__(self, selection):
         mapped = list(selection)
@@ -186,25 +187,49 @@ def _diffraction_reduction_plan(shape, dtype, operation, working_memory_mb=None)
     }
 
 
-def _scan_block_slices(shape, max_patterns):
-    """Yield rectangular basic scan slices with at most max_patterns entries."""
+def _fast_scan_axis(source):
+    """Prefer contiguous reads without changing the returned coordinate order."""
+    if isinstance(source, np.ndarray) and source.ndim == 4:
+        return int(abs(source.strides[1]) <= abs(source.strides[0]))
+    # A basic-slice reader need not expose shape or strides of its own.
+    return getattr(source, 'fast_scan_axis', -1)
+
+
+def _block_lengths(shape, max_patterns, chunk_limits=None, fast_axis=-1):
+    """Fill the fastest available scan dimension first, honoring user caps."""
     if isinstance(max_patterns, (bool, np.bool_)) or not isinstance(max_patterns, (int, np.integer)) or max_patterns < 1:
         raise ValueError('max_patterns must be a positive integer.')
+    lengths = list(shape[:-2])
+    if chunk_limits is not None:
+        lengths = [min(n, limit) for n, limit in zip(lengths, chunk_limits)]
+    lengths[fast_axis] = min(lengths[fast_axis], max_patterns)
+    if len(lengths) == 2:
+        other = 1 - (fast_axis % 2)
+        lengths[other] = min(lengths[other], max_patterns // lengths[fast_axis])
+    return tuple(lengths)
+
+
+def _scan_block_slices(shape, max_patterns, chunk_limits=None, fast_axis=-1):
+    """Yield rectangular basic scan slices with at most max_patterns entries."""
+    lengths = _block_lengths(shape, max_patterns, chunk_limits, fast_axis)
+    yield from _source_chunk_slices(shape, lengths, fast_axis)
+
+
+def _source_chunk_slices(shape, lengths, fast_axis=-1):
+    """Yield basic scan slices without selecting or reshaping source pixels."""
     scan_shape = shape[:-2]
-    if len(scan_shape) == 1:
-        lengths = (min(scan_shape[0], max_patterns),)
-    else:
-        width = min(scan_shape[1], max_patterns)
-        lengths = (min(scan_shape[0], max_patterns // width), width)
     grid = tuple((size + length - 1) // length for size, length in zip(scan_shape, lengths))
-    for index in np.ndindex(*grid):
+    column_major = fast_axis == 0 and len(grid) == 2
+    for index in np.ndindex(*(grid[::-1] if column_major else grid)):
+        if column_major:
+            index = index[::-1]
         yield tuple(
             slice(i * length, min((i + 1) * length, size))
             for i, length, size in zip(index, lengths, scan_shape)
         )
 
 
-def _iter_diffraction_blocks(source, max_patterns, mask=None):
+def _iter_diffraction_blocks(source, max_patterns, mask=None, *, chunk_limits=None):
     """Yield (block, selected_count), never gathering the full selected stack.
 
     Basic rectangular slices work even for non-contiguous arrays. An optional
@@ -213,7 +238,7 @@ def _iter_diffraction_blocks(source, max_patterns, mask=None):
     ``mask`` must already be validated with :func:`_validate_scan_mask`.
     """
     shape = _diffraction_shape(source)
-    for slices in _scan_block_slices(shape, max_patterns):
+    for slices in _scan_block_slices(shape, max_patterns, chunk_limits, _fast_scan_axis(source)):
         block_count = int(np.prod([s.stop - s.start for s in slices]))
         local_mask = None if mask is None else mask[slices]
         count = block_count if local_mask is None else int(np.count_nonzero(local_mask))
@@ -226,7 +251,8 @@ def _iter_diffraction_blocks(source, max_patterns, mask=None):
         del block
 
 
-def _reduce_diffraction(source, operation='mean', *, mask=None, working_memory_mb=None):
+def _reduce_diffraction(source, operation='mean', *, mask=None, working_memory_mb=None,
+                        chunk_limits=None):
     """Reduce leading scan axes using stable, memory-budgeted block statistics.
 
     Floating/complex input retains NumPy's result dtype, integer means/stds
@@ -242,7 +268,9 @@ def _reduce_diffraction(source, operation='mean', *, mask=None, working_memory_m
     count = 0
     aggregate = None
     moment = None
-    for block, batch_count in _iter_diffraction_blocks(source, plan['max_patterns'], mask):
+    for block, batch_count in _iter_diffraction_blocks(
+        source, plan['max_patterns'], mask, chunk_limits=chunk_limits,
+    ):
         axes = tuple(range(block.ndim - 2))
         with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
             if operation in ('min', 'max'):

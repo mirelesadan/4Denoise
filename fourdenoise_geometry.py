@@ -4,6 +4,10 @@ import numpy as np
 from copy import deepcopy
 from numbers import Integral
 from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.special import cosdg, sindg
+
+from fourdenoise_axes import _unit_description
+
 
 def _center_beam_metadata_from_pixels(radius_px, center_px, shape, *,
                                       units=None, conv_factor=None,
@@ -25,9 +29,9 @@ def _center_beam_metadata_from_pixels(radius_px, center_px, shape, *,
         'center_px': center_px,
         'shape': shape,
         'coordinate_convention': (
-            "center_px is an array-coordinate (ky, kx) pair. "
+            "center_px is an array-coordinate (Ky, Kx) pair. "
             "center_calibrated, when present, is relative to the diffraction "
-            "origin with positive ky upward and positive kx to the right."
+            "origin with positive Ky upward and positive Kx to the right."
         ),
     }
 
@@ -59,10 +63,40 @@ def _center_beam_metadata_from_pixels(radius_px, center_px, shape, *,
     return metadata
 
 
+def _recalibrated_beam(metadata, shape, old_factor, units, factor):
+    """Keep the beam fixed in pixels when changing or removing calibration."""
+    if metadata is None:
+        return None
+    center, source = _beam_center_pixels(shape, metadata, old_factor)
+    result = deepcopy(metadata)
+    radius = result.get('radius_px')
+    if radius is None and result.get('radius_calibrated') is not None:
+        previous = result.get('conv_factor', old_factor)
+        if (not isinstance(previous, (int, float, np.integer, np.floating))
+                or not np.isfinite(previous) or previous <= 0):
+            raise ValueError('Cannot change calibration without the original beam conversion factor.')
+        radius = float(_snap_pixel_indices(float(result['radius_calibrated']) / previous))
+    for key in ('calibrated_units', 'conv_factor', 'center_calibrated', 'radius_calibrated'):
+        result.pop(key, None)
+    if source != 'image midpoint':
+        result['center_px'] = center
+    if radius is not None:
+        if not np.isfinite(float(radius)) or float(radius) <= 0:
+            raise ValueError('Direct-beam radius must be positive and finite.')
+        result['radius_px'] = float(radius)
+    if factor is not None:
+        result.update(calibrated_units=units, conv_factor=factor)
+        if source != 'image midpoint':
+            result['center_calibrated'] = _center_to_calibrated(center, shape, factor)
+        if radius is not None:
+            result['radius_calibrated'] = float(radius) * factor
+    return result
+
+
 def _resampled_center_beam_metadata(metadata, old_shape, new_shape, *,
                                     crop_origin=(0, 0), crop_shape=None,
                                     units=None, conv_factor=None):
-    """Map a circular beam through an integer crop and isotropic resampling.
+    """Map a circular beam through a pixel-edge crop and isotropic resampling.
 
     Return None when the old geometry is stale, the beam center is cropped out,
     or unequal axis scales would turn the circle into an ellipse. Historical
@@ -73,23 +107,31 @@ def _resampled_center_beam_metadata(metadata, old_shape, new_shape, *,
     old_shape = tuple(old_shape)
     new_shape = tuple(new_shape)
     crop_shape = tuple(crop_shape) if crop_shape is not None else old_shape
-    if tuple(metadata.get('shape', ())) != old_shape:
-        return None
-    if 'center_px' not in metadata or 'radius_px' not in metadata:
+    if tuple(metadata.get('shape', old_shape)) != old_shape:
         return None
 
     scales = np.asarray(new_shape, dtype=float) / np.asarray(crop_shape, dtype=float)
     if not np.isclose(scales[0], scales[1]):
         return None
-    center = np.asarray(metadata['center_px'], dtype=float)
+    old_factor = None if conv_factor is None else conv_factor * scales[0]
+    center, key = _beam_center_pixels(old_shape, metadata, old_factor)
+    if key == 'image midpoint':
+        return None
     origin = np.asarray(crop_origin, dtype=float)
     new_center = (center - origin + 0.5) * scales - 0.5
     if not np.all(np.isfinite(new_center)) or np.any(new_center < 0) or np.any(
         new_center > np.asarray(new_shape) - 1
     ):
         return None
+    radius = metadata.get('radius_px')
+    if radius is None and 'radius_calibrated' in metadata:
+        factor = metadata.get('conv_factor', old_factor)
+        if factor is not None and np.isfinite(factor) and factor > 0:
+            radius = metadata['radius_calibrated'] / factor
+    if radius is None:
+        return dict(center_px=tuple(new_center), shape=new_shape, source='resampling')
     return _center_beam_metadata_from_pixels(
-        float(metadata['radius_px']) * scales[0], new_center, new_shape,
+        float(radius) * scales[0], new_center, new_shape,
         units=units, conv_factor=conv_factor,
         source='resampling', parent_source=metadata.get('source'),
     )
@@ -134,13 +176,27 @@ def _resized_data_metadata(metadata, old_shape, new_shape, domain, method):
     return result
 
 
-def _beam_center_pixels(shape, metadata=None, conv_factor=None):
+def _pixel_pair(value, name='center'):
+    """Validate a detector coordinate without rounding or coercing strings."""
+    pair = np.asarray(value)
+    if pair.shape != (2,) or pair.dtype.kind not in 'iuf' or not np.isfinite(pair).all():
+        raise ValueError(f'{name} must contain two finite (Ky, Kx) coordinates.')
+    return tuple(map(float, pair))
+
+
+def _beam_center_pixels(shape, metadata=None, conv_factor=None, *, center=None):
     """Resolve a canonical beam center once for rotations, strain and plotting.
 
     Prefer current center_px over historical mean-fit coordinates. Reject
     stale geometry rather than rotating about a believable but wrong pivot.
     The fallback is the subpixel image midpoint, never a rounded pixel.
     """
+    if isinstance(center, str):
+        if center != 'midpoint':
+            raise ValueError("center must be None, 'midpoint', or a (Ky, Kx) pixel pair.")
+        metadata = None
+    elif center is not None:
+        return _pixel_pair(center), 'explicit'
     if metadata is not None:
         if not isinstance(metadata, dict):
             raise ValueError('center_beam_metadata must be a dictionary or None.')
@@ -153,16 +209,30 @@ def _beam_center_pixels(shape, metadata=None, conv_factor=None):
                 raise ValueError('center_beam_metadata has a stale pattern shape; update it first.')
         for key in ('center_px', 'mean_fit_center_px'):
             if metadata.get(key) is not None:
-                center = np.asarray(metadata[key], dtype=float)
-                if center.shape != (2,) or not np.isfinite(center).all():
-                    raise ValueError(f'{key} must contain a finite coordinate pair.')
-                return tuple(center), key
+                return _pixel_pair(metadata[key], key), key
         if metadata.get('center_calibrated') is not None:
             factor = metadata.get('conv_factor', conv_factor)
             if factor is None or not np.isscalar(factor) or not np.isfinite(factor) or factor <= 0:
                 raise ValueError('center calibration factor must be positive and finite.')
-            return _calibrated_center_to_pixels(metadata['center_calibrated'], factor, shape), 'center_calibrated'
+            calibrated = _pixel_pair(metadata['center_calibrated'], 'center_calibrated')
+            return _calibrated_center_to_pixels(calibrated, factor, shape), 'center_calibrated'
     return tuple((size - 1) / 2 for size in shape), 'image midpoint'
+
+
+def _annulus_mask(radius, inner, outer, include_outer=False):
+    """Use disjoint radial bins by default, including the inner boundary."""
+    if not isinstance(include_outer, (bool, np.bool_)):
+        raise TypeError('include_outer must be boolean.')
+    return (radius >= inner) & ((radius <= outer) if include_outer else (radius < outer))
+
+
+def _cartesian_annulus(shape, center, radii, include_outer=False):
+    """Boolean Cartesian annulus shared by virtual detectors and Braggness."""
+    inner, outer = _pixel_pair(radii, 'annulus')
+    if not 0 <= inner < outer:
+        raise ValueError('annulus requires 0 <= inner < outer.')
+    y, x = np.ogrid[:shape[0], :shape[1]]
+    return _annulus_mask(np.hypot(y - center[0], x - center[1]), inner, outer, include_outer)
 
 
 def _cropped_data_metadata(metadata, old_shape, new_shape, *, real_bounds=None,
@@ -194,8 +264,7 @@ def _cropped_data_metadata(metadata, old_shape, new_shape, *, real_bounds=None,
     )
     changed = tuple(old_pattern) != tuple(new_pattern) or reciprocal_bounds != ((0, old_pattern[0]), (0, old_pattern[1]))
     if changed:
-        fractional = any(not float(v).is_integer() for bounds in reciprocal_bounds for v in bounds)
-        result['center_beam_metadata'] = None if fractional or metadata.get('polar_metadata') is not None else _resampled_center_beam_metadata(
+        result['center_beam_metadata'] = None if metadata.get('polar_metadata') is not None else _resampled_center_beam_metadata(
             result['center_beam_metadata'], old_pattern, new_pattern,
             crop_origin=tuple(a for a, _ in reciprocal_bounds),
             crop_shape=tuple(b - a for a, b in reciprocal_bounds),
@@ -207,8 +276,8 @@ def _cropped_data_metadata(metadata, old_shape, new_shape, *, real_bounds=None,
 def _flipped_data_metadata(metadata, shape, *, flip_axes):
     """Update signed scan steps, beam/cepstral centers and the R/Q frame."""
     result = _resized_data_metadata(metadata, shape, shape, 'real', 'area')
-    q_axes = (len(shape) - 2, len(shape) - 1)
-    if result['polar_metadata'] is not None and any(a in q_axes for a in flip_axes):
+    detector_axes = (len(shape) - 2, len(shape) - 1)
+    if result['polar_metadata'] is not None and any(a in detector_axes for a in flip_axes):
         raise ValueError('Flipping polar radius or angle axes would invalidate polar metadata; convert to Cartesian first.')
     if len(shape) == 4 and result['real_conv_factor'] is not None:
         steps = list(_real_spacing_pair(_normalize_real_spacing(result['real_conv_factor'])))
@@ -218,26 +287,27 @@ def _flipped_data_metadata(metadata, shape, *, flip_axes):
                 origin[a] += (shape[a] - 1) * steps[a]
                 steps[a] *= -1
         result['real_origin'] = tuple(origin)
-        result['real_conv_factor'] = steps[0] if np.isclose(*steps) else tuple(steps)
+        result['real_conv_factor'] = steps[0] if np.isclose(*steps, atol=0, rtol=1e-12) else tuple(steps)
     for field in ('center_beam_metadata', 'cepstral_metadata'):
         record = result[field]
         if record is None:
             continue
-        for key in ('center_px', 'mean_fit_center_px', 'std_fit_center_px', 'target_center_px'):
+        # Reflect positions on the current canvas, never spreads or historical fits.
+        for key in ('center_px', 'mean_fit_center_px', 'target_center_px'):
             if key in record:
                 center = np.asarray(record[key], dtype=float)
                 if center.shape == (2,):
-                    record[key] = tuple(shape[-2 + i] - 1 - c if q_axes[i] in flip_axes else c for i, c in enumerate(center))
+                    record[key] = tuple(shape[-2 + i] - 1 - c if detector_axes[i] in flip_axes else c for i, c in enumerate(center))
         if field == 'center_beam_metadata' and 'center_calibrated' in record:
             center = np.asarray(record['center_calibrated'], dtype=float)
             if center.shape == (2,):
-                record['center_calibrated'] = tuple(-c if q_axes[i] in flip_axes else c for i, c in enumerate(center))
+                record['center_calibrated'] = tuple(-c if detector_axes[i] in flip_axes else c for i, c in enumerate(center))
     if metadata.get('rq_calibration') is not None:
         from fourdenoise_rq import _reframe_rq_calibration
         real, reciprocal = np.eye(2), np.eye(2)
         for a in flip_axes:
-            if a in q_axes:
-                reciprocal[1 - (a - q_axes[0]), 1 - (a - q_axes[0])] = -1
+            if a in detector_axes:
+                reciprocal[1 - (a - detector_axes[0]), 1 - (a - detector_axes[0])] = -1
             elif len(shape) == 4:
                 real[1 - a, 1 - a] = -1
         result['rq_calibration'] = _reframe_rq_calibration(metadata['rq_calibration'], real=real, reciprocal=reciprocal)
@@ -246,8 +316,64 @@ def _flipped_data_metadata(metadata, shape, *, flip_axes):
     return result
 
 
-def _rotated_data_metadata(metadata, old_shape, new_shape, *, angle_degrees):
-    """Map beam coordinates through image-centered rotation and reframe R/Q."""
+def _rotation_plan(shape, metadata, angle, units, order, center, reshape):
+    """Return degrees, output shape and either an inverse affine or column shift.
+
+    Cartesian coordinates are row first, so the *forward* CCW transform in
+    (Ky, Kx) array coordinates is [[cos, -sin], [sin, cos]]. The sampling
+    transform is its transpose. Shape planning never reads a pattern.
+    """
+    value = np.asarray(angle)
+    if value.ndim or value.dtype.kind not in 'iuf' or not np.isfinite(value):
+        raise ValueError('angle must be a finite scalar.')
+    if not isinstance(units, str) or units.lower().strip() not in (
+        'deg', 'degree', 'degrees', 'rad', 'radian', 'radians',
+    ):
+        raise ValueError("units must be 'deg' or 'rad'.")
+    if isinstance(order, bool) or not isinstance(order, Integral) or not 0 <= order <= 5:
+        raise ValueError('order must be an integer from 0 to 5.')
+    if not isinstance(reshape, (bool, np.bool_)):
+        raise TypeError('reshape must be boolean.')
+    degrees = (float(value) % 360.0 if units.strip().lower().startswith('deg')
+               else np.degrees(float(value) % (2 * np.pi)))
+    if metadata.get('cepstral_metadata') is not None:
+        raise ValueError('rotate_dps requires diffraction data; rotate before EWPC.')
+    if metadata.get('polar_metadata') is not None:
+        if center is not None:
+            raise ValueError('The polar origin is fixed; choose center in to_polar.')
+        _, _, theta, _, _, step = _polar_grid(metadata['polar_metadata'], shape)
+        if not _full_turn(theta):
+            raise ValueError('Periodic polar rotation requires full 360-degree coverage.')
+        shift = -degrees / step
+        if np.isclose(shift, round(shift), atol=1e-10, rtol=0):
+            shift = int(round(shift))
+        return degrees, tuple(shape), None, shift
+
+    pivot, _ = _beam_center_pixels(shape, metadata.get('center_beam_metadata'),
+                                   metadata.get('reciprocal_conv_factor'), center=center)
+    size = np.asarray(shape)
+    if np.any(np.asarray(pivot) < 0) or np.any(np.asarray(pivot) > size - 1):
+        raise ValueError('Rotation center must lie inside the diffraction pattern.')
+    c, s = cosdg(degrees), sindg(degrees)
+    forward = np.array(((c, -s), (s, c)))
+    output = size
+    if reshape:
+        # Expand symmetrically about the original image midpoint. A displaced
+        # pivot also translates the rotated footprint relative to that midpoint.
+        displacement = np.asarray(pivot) - (size - 1) / 2
+        extra = 2 * np.abs(displacement - forward @ displacement)
+        output = np.floor(np.abs(forward) @ size + extra + 0.5).astype(int)
+        if np.any(extra > 1e-10):
+            # Retain pixel alignment at a displaced pivot, including for
+            # odd/even detector pairs and exact multiples of 90 degrees.
+            output += (size - output) % 2
+    offset = pivot - forward.T @ (pivot + (output - size) / 2)
+    return degrees, tuple(map(int, output)), forward.T, offset
+
+
+def _rotated_data_metadata(metadata, old_shape, new_shape, *, angle_degrees,
+                           inverse_matrix=None, offset=None):
+    """Use the same pixel transform as the sampler and reframe R/Q."""
     if metadata.get('cepstral_metadata') is not None:
         raise ValueError('Diffraction rotation cannot retain cepstral coordinates.')
     result = _resized_data_metadata(metadata, old_shape, old_shape, 'real', 'area')
@@ -257,19 +383,29 @@ def _rotated_data_metadata(metadata, old_shape, new_shape, *, angle_degrees):
     )
     if metadata.get('polar_metadata') is not None:
         _, _, theta, _, _, _ = _polar_grid(metadata['polar_metadata'], old_shape[-2:])
-        if tuple(old_shape) != tuple(new_shape) or not np.isclose(theta[1] - theta[0], 360):
+        if tuple(old_shape) != tuple(new_shape) or not _full_turn(theta):
             raise ValueError('Polar rotation requires unchanged shape and full-circle angular support.')
         result['center_beam_metadata'] = None
     elif result['center_beam_metadata'] is not None:
-        beam = result['center_beam_metadata']
-        if 'radius_px' not in beam:
-            result['center_beam_metadata'] = None
-        else:
-            center, _ = _beam_center_pixels(old_shape[-2:], beam, result['reciprocal_conv_factor'])
+        beam = _recalibrated_beam(
+            result['center_beam_metadata'], old_shape[-2:], result['reciprocal_conv_factor'],
+            result['reciprocal_units'], result['reciprocal_conv_factor'],
+        )
+        center, key = _beam_center_pixels(old_shape[-2:], beam, result['reciprocal_conv_factor'])
+        if inverse_matrix is None:
             old_mid = (np.asarray(old_shape[-2:]) - 1) / 2
             new_mid = (np.asarray(new_shape[-2:]) - 1) / 2
-            # Array rows point down; positive SciPy angles are Cartesian CCW.
-            new_center = _rotation_matrix(angle_degrees) @ (np.asarray(center) - old_mid) + new_mid
+            inverse_matrix = _rotation_matrix(angle_degrees).T
+            offset = old_mid - inverse_matrix @ new_mid
+        new_center = inverse_matrix.T @ (np.asarray(center) - offset)
+        if (key == 'image midpoint' or np.any(new_center < -1e-9)
+                or np.any(new_center > np.asarray(new_shape[-2:]) - 1 + 1e-9)):
+            result['center_beam_metadata'] = None
+        elif 'radius_px' not in beam:
+            result['center_beam_metadata'] = dict(
+                center_px=tuple(new_center), shape=tuple(new_shape[-2:]), source='rotation',
+            )
+        else:
             result['center_beam_metadata'] = _center_beam_metadata_from_pixels(
                 beam['radius_px'], new_center, new_shape[-2:],
                 units=result['reciprocal_units'], conv_factor=result['reciprocal_conv_factor'],
@@ -297,18 +433,15 @@ def _transform_geometry(metadata, old_shape, new_shape, operation, **kwargs):
     return _GEOMETRY_OPERATIONS[operation](metadata, old_shape, new_shape, **kwargs)
 
 
-def _polar_spec(shape, center=None, r_max=None, output_shape=None):
+def _polar_spec(shape, center=None, r_max=None, output_shape=None, *,
+                beam_metadata=None, conv_factor=None):
     """Resolve a Cartesian-to-polar sampling domain without allocating pixels.
 
-    The default center is the subpixel midpoint, and the default radius fits
+    The default center is the stored beam or subpixel midpoint. The radius fits
     inside the canvas. Returned sizes match HyperData.to_polar defaults.
     """
     height, width = shape
-    center = ((height - 1) / 2, (width - 1) / 2) if center is None else center
-    values = np.asarray(center)
-    if values.shape != (2,) or values.dtype.kind not in 'iuf' or not np.all(np.isfinite(values)):
-        raise ValueError('center must contain two finite (y, x) pixel coordinates.')
-    cy, cx = map(float, values)
+    (cy, cx), _ = _beam_center_pixels(shape, beam_metadata, conv_factor, center=center)
     if not (0 <= cy <= height - 1 and 0 <= cx <= width - 1):
         raise ValueError('center must lie inside the diffraction pattern bounds.')
     if r_max is None:
@@ -334,6 +467,45 @@ def _polar_spec(shape, center=None, r_max=None, output_shape=None):
             raise ValueError('output_shape must contain two positive integers.')
         sizes = tuple(map(int, sizes))
     return (cy, cx), radius, sizes
+
+
+def _polar_origin_beam(shape, origin, metadata, factor):
+    """Archive only measured geometry centered on the polar sampling origin."""
+    if not metadata:
+        return None
+    try:
+        beam = _recalibrated_beam(metadata, shape, factor, None, None)
+    except (TypeError, ValueError):
+        # The sampling origin is already validated. An explicit origin can
+        # bypass stale metadata, but we must not restore it on reconstruction.
+        return None
+    if beam.get('center_px') is None or not np.allclose(beam['center_px'], origin, rtol=0, atol=1e-9):
+        return None
+    return dict(center_px=tuple(origin), radius_px=beam.get('radius_px'),
+                source=beam.get('source', 'center_beam_metadata'))
+
+
+def _reconstructed_beam(metadata, shape, origin, radial_support, output_radius, units, factor):
+    """Restore beam geometry, not historical fits or missing diffraction data."""
+    beam = metadata.get('cartesian_origin_beam')
+    if not beam or radial_support[0] > 0 or not _full_turn(metadata.get('theta_range', (0, 360))):
+        return None
+    if any(not 0 <= pos <= n - 1 for pos, n in zip(origin, shape)):
+        return None
+    source = dict(source='polar_reconstruction', parent_source=beam.get('source'))
+    radius = beam.get('radius_px')
+    if radius is not None and radius <= radial_support[1]:
+        scaled_radius = radius * output_radius / radial_support[1]
+        if all(scaled_radius <= min(pos, n - 1 - pos) + 1e-9 for pos, n in zip(origin, shape)):
+            return _center_beam_metadata_from_pixels(
+                scaled_radius, origin, shape, units=units, conv_factor=factor, **source,
+            )
+    return _recalibrated_beam(dict(shape=shape, center_px=origin, **source), shape, None, units, factor)
+
+
+def _full_turn(angles):
+    """Only true full-circle support is periodic, even after a fractional crop."""
+    return bool(np.isclose(angles[1] - angles[0], 360., rtol=0, atol=1e-9))
 
 
 def _polar_grid(metadata, shape):
@@ -368,6 +540,25 @@ def _polar_grid(metadata, shape):
     if nr > 1 and not np.isclose(dr * (nr - 1), radius[1] - radius[0]):
         raise ValueError('Polar radial sample step is inconsistent with radial range and shape.')
     return radius, support, theta, dr, t0, dt
+
+
+def _polar_cell_edges(radial, radial_support, angles, angular_support):
+    """Return pixel-radius and degree edges for integration and circular plots.
+
+    Adjacent samples share a midpoint. Only a complete turn wraps across
+    the seam. The first and last cells of a cropped sector end exactly at
+    the declared support, not a half-step into a missing sector.
+    """
+    radius_edges = np.r_[radial_support[0], (radial[:-1] + radial[1:]) / 2,
+                         radial_support[1]]
+    start, stop = angular_support
+    if _full_turn(angular_support):
+        start = angles[0] - 180.0 / len(angles)
+        stop = start + 360.0
+    theta_edges = np.r_[start, (angles[:-1] + angles[1:]) / 2, stop]
+    if np.any(np.diff(radius_edges) < 0) or np.any(np.diff(theta_edges) < 0):
+        raise ValueError('Polar samples and support do not define increasing cell edges.')
+    return radius_edges, theta_edges
 
 
 def _resampled_polar_metadata(metadata, old_shape, new_shape, *, bounds=None,
@@ -460,6 +651,14 @@ def _resampled_cepstral_metadata(metadata, old_shape, new_shape, *, bounds=None)
     return result
 
 
+def _snap_pixel_indices(values):
+    """Discard only calibration roundoff at integer pixel boundaries."""
+    values = np.asarray(values, dtype=float)
+    nearest = np.rint(values)
+    tolerance = np.maximum(1e-12, 8 * np.spacing(np.abs(values)))
+    return np.where(np.abs(values - nearest) <= tolerance, nearest, values)
+
+
 def _parse_reciprocal_crop_limits(limits, length, *, name, mode='pixels',
                                   conv_factor=None, axis=0,
                                   allow_fractional_index=False):
@@ -494,11 +693,8 @@ def _parse_reciprocal_crop_limits(limits, length, *, name, mode='pixels',
         raise ValueError(f"{name} must be an index or a length-2 range.")
 
     # Remove conversion roundoff without discarding meaningful subpixel offsets.
-    bounds = tuple(
-        int(np.rint(value)) if np.isclose(value, np.rint(value), rtol=0, atol=1e-12)
-        else float(value)
-        for value in (start, end)
-    )
+    bounds = tuple(int(value) if value.is_integer() else float(value)
+                   for value in _snap_pixel_indices([start, end]))
     if not (0 <= bounds[0] < bounds[1] <= length):
         raise ValueError(
             f"{name}: range {bounds} must satisfy 0 <= start < end <= {length}."
@@ -613,7 +809,7 @@ def _scaled_real_spacing(spacing, factors):
         float(value) * float(factor)
         for value, factor in zip(_real_spacing_pair(spacing), factors)
     )
-    return result[0] if np.isclose(result[0], result[1]) else result
+    return result[0] if np.isclose(result[0], result[1], atol=0, rtol=1e-12) else result
 
 
 def _normalize_real_origin(origin):
@@ -625,6 +821,24 @@ def _normalize_real_origin(origin):
     if values.shape != (2,) or not np.all(np.isfinite(values)):
         raise ValueError("real_origin must be a finite (y, x) pair.")
     return tuple(float(value) for value in values)
+
+
+def _recalibrated_origin(origin, old_units, new_units, override=None):
+    """Preserve the first scan position in physical space when units change."""
+    if override is not None:
+        return _normalize_real_origin(override)
+    origin = _normalize_real_origin(origin)
+    if old_units is None or new_units is None or old_units == new_units or not any(origin):
+        return origin
+    # py4DSTEM uses 'A' for angstroms in the real-space dimension record.
+    before, after = (_unit_description('angstrom' if u == 'A' else u)
+                     for u in (old_units, new_units))
+    if before is None or after is None or before[0] != 'length' or after[0] != 'length':
+        raise ValueError(
+            f'Cannot convert a nonzero real_origin from {old_units!r} to {new_units!r}. '
+            'Supply the new scan origin explicitly.'
+        )
+    return _normalize_real_origin(np.asarray(origin) * (before[1] / after[1]))
 
 
 def _parse_real_selection(value, max_len, name, mode, conv_factor,
@@ -642,10 +856,10 @@ def _parse_real_selection(value, max_len, name, mode, conv_factor,
         if not np.all(np.isfinite((a, b))):
             raise ValueError(f"{name} range must contain finite values.")
         if mode == 'calibrated':
-            a = (a - origin) / conv_factor
-            b = (b - origin) / conv_factor
+            a, b = _snap_pixel_indices((np.array([a, b]) - origin) / conv_factor)
             if conv_factor > 0:
-                start = int(np.floor(a))
+                # Include exactly the pixel centers in physical [low, high).
+                start = int(np.ceil(a))
                 stop = int(np.ceil(b))
             else:
                 # Physical [low, high) runs opposite to pixel index order.
@@ -687,6 +901,36 @@ def _parse_real_selection(value, max_len, name, mode, conv_factor,
         return index, index + 1, 'index'
 
     raise ValueError(f"{name} must be a scalar, a length-2 range, or None.")
+
+
+def _format_reciprocal_unit_text(units):
+    """Display reciprocal-space units consistently in views and diagnostics."""
+    if units is None:
+        return "px"
+
+    normalized = units.lower().replace(" ", "")
+    if normalized in {'inv_ang', 'invang', 'a-1', 'a^-1', 'å^-1', 'å-1', 'ang^-1', 'ang-1'}:
+        return r"Å$^{-1}$"
+    if normalized in {'mrad', 'mrads'}:
+        return "mrad"
+    if normalized in {'deg', 'degree', 'degrees'}:
+        return r"$^\circ$"
+    return units
+
+
+def _format_real_unit_text(units):
+    """Display real-space units consistently in views and diagnostics."""
+    if units is None:
+        return "px"
+
+    normalized = units.lower().replace(" ", "")
+    if normalized in {'ang', 'angstrom', 'angstroms', 'å', 'ångström', 'a'}:
+        return "Å"
+    if normalized in {'nm', 'nanometer', 'nanometers'}:
+        return "nm"
+    if normalized in {'um', 'µm', 'micron', 'microns'}:
+        return "µm"
+    return units
 
 
 def _normalize_unit_mode(unit_mode, label='axis_units'):
@@ -743,11 +987,10 @@ def _center_to_calibrated(center_px, shape, conv_factor):
 
 
 def _calibrated_center_to_pixels(center, conv_factor, shape):
-    """Convert calibrated reciprocal ``(ky, kx)`` to pixel coordinates."""
+    """Convert midpoint-referenced ``(..., Ky/Kx)`` pairs to absolute pixels."""
     center = np.asarray(center, dtype=float)
-    origin_y = (int(shape[0]) - 1) / 2.0
-    origin_x = (int(shape[1]) - 1) / 2.0
-    return (
-        origin_y - center[0] / float(conv_factor),
-        origin_x + center[1] / float(conv_factor),
-    )
+    if center.shape[-1:] != (2,) or not np.isfinite(center).all():
+        raise ValueError('center must contain finite (Ky, Kx) pairs.')
+    origin = (np.asarray(shape) - 1) / 2
+    pixels = _snap_pixel_indices(origin + center * np.array([-1, 1]) / float(conv_factor))
+    return tuple(pixels) if center.ndim == 1 else pixels

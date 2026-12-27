@@ -20,8 +20,12 @@ Core dependencies and an IPython kernel suffice; no microscope file is needed.
   intensities aligned within each pattern.
 - Refine subpixel centers, audit a raw circular-window sum, and explicitly
   request a local-background correction.
+- Inspect [measurement reliability](../guides/peaks-and-strain.md#measure-peak-reliability)
+  with a contrast SNR map, connected pixel counts and a single-spot overlay.
 - Compare thresholds on weak-spot and diffuse patterns, including false
   detections and missed peaks rather than only ideal overlays.
+- [Compare center estimators](../guides/peaks-and-strain.md#compare-center-estimators)
+  on ragged peak lists without changing the candidate IDs.
 - Check localization against registered reference coordinates when available.
 - Audit the Braggness formula and interpret its validity mask and score map
   separately from detected peaks or intensity-window sums.
@@ -36,16 +40,22 @@ weak four-spot, and diffuse-ring regions, a central Gaussian, and reproducible
 Poisson noise. Intensity scales and nm/mrad calibration are invented. These
 are teaching image features, not simulated scattering or verified phases.
 
-`HyperData.get_peaks(return_details=True)` returns nested `[Ry][Rx]` lists of
-`PeakDetectionResult`. Their integer `(n_peaks, 2)` coordinates are absolute
-`(y, x)` pixels; counts can vary. Refinement and integration return corresponding
-ragged lists. Correlation scores are not integrated intensities or confidence
-probabilities. Symmetry repair is disabled, so no assumed peaks are generated.
+Here `HyperData.get_peaks(..., return_scan=True)` returns a `PeakScanResult`.
+Its `coords[i, j]` contains integer `(n_peaks, 2)` positions in absolute
+`(Ky, Kx)` pixels. Counts can vary. Compare the
+[diagnostic maps](../guides/peaks-and-strain.md#inspect-a-scan-of-detections)
+with the overlays before refining spots. Symmetry repair is disabled. Raw
+window sums at integer detections can differ from sums at refined positions.
 
-The source API's `DiffractionSource.get_peaks()` instead returns a
-`PeakScanResult` or writes its own numeric peak file; these are distinct return
-contracts. Use the source workflow for bounded input processing or large
-collections instead of materializing every tutorial list.
+The default in-memory `get_peaks` call returns lists, and `return_details=True` returns
+lists of individual `PeakDetectionResult` objects. The source API returns a
+`PeakScanResult` directly or writes its own numeric peak file. Use the latter
+for large collections instead of materializing all rows.
+
+At the refinement stage, `get_centers(..., return_details=True)` instead
+returns `PeakMeasurements`. Pass the full pixel-space detection result
+to preserve skipped and symmetry-generated rows, then inspect
+`measurements.status[i, j]` before using its coordinates.
 
 ## Independent Measurements
 
@@ -53,6 +63,11 @@ The peak-count map shows how many template maxima passed the chosen rule.
 The peak-window sum includes local background and can double-count overlapping
 integration windows. Background rings require a suitable local model; corrected
 values are not silently clipped.
+
+The separate [overlapping-spots control](../guides/peaks-and-strain.md#fit-overlapping-spots-together)
+compares two independent fits with one joint fit against known centers.
+Set `second_height = 0` to test a spurious second seed. This control always
+uses its own pixels, even if the main input is an experimental scan.
 
 Braggness uses the original selected intensities, not the detected coordinates:
 subtract a full-pattern Gaussian, keep positive residuals, sum the brightest

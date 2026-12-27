@@ -37,6 +37,28 @@ class GetClustersTests(unittest.TestCase):
         self.assertEqual(details['reduction_method'], 'pca')
         self.assertEqual(details['explained_variance_ratio'].shape, (3,))
 
+    def test_radial_selection_matches_displaced_and_polar_detectors(self):
+        dataset = fd.HyperData(
+            self.data, center_beam_metadata={'center_px': (2, 3), 'shape': (6, 6)},
+            reciprocal_units='mrad', reciprocal_conv_factor=0.25,
+        )
+        polar = dataset.to_polar(output_shape=(7, 12), r_max=2, progress=False)
+        for data, center in ((dataset, None), (dataset, 'midpoint'), (polar, None)):
+            for inclusive in (False, True):
+                settings = dict(center=center, detector_units='calibrated', include_outer=inclusive)
+                _, info = data.get_clusters(
+                    n_components=2, n_clusters=2, r_centerBeam=0.25, outer_ring=0.5,
+                    return_diagnostics=True, **settings,
+                )
+                expected = data.virtual_image((0.25, 0.5), show=False, **settings)
+                np.testing.assert_allclose(
+                    data.array[..., info['detector_mask']].sum(axis=-1, dtype=np.float64),
+                    expected.array, rtol=1e-6,
+                )
+                self.assertEqual(info['center_px'], (2.5, 2.5) if center else (2, 3))
+        with self.assertRaisesRegex(ValueError, "polar origin"):
+            polar.get_clusters(n_components=2, n_clusters=2, outer_ring=1, center=(2, 2))
+
     def test_soft_weighted_pca_and_gaussian_mixture(self):
         detector_mask = np.ones((6, 6), dtype=bool)
         detector_mask[0] = False

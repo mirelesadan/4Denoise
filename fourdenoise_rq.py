@@ -6,9 +6,7 @@ import warnings
 
 import numpy as np
 
-from fourdenoise_geometry import (
-    _calibrated_center_to_pixels, _real_spacing_pair, _resolve_unit_mode,
-)
+from fourdenoise_geometry import _real_spacing_pair, _resolve_unit_mode
 
 
 def _finite_number(value, name, *, positive=False):
@@ -302,7 +300,7 @@ class RQComparison:
         self._status = self.figure.text(.07, .012, 'Preview only. Apply calibration to store orientation.', fontsize=9)
         self._pivot_artist, = self.axes[-1].plot([], [], '+', color='#ffdc73', markersize=12, zorder=7)
         self._q_vectors = []
-        for text, color in (('Qx', '#ffad42'), ('Qy', '#5edfe3')):
+        for text, color in (('Kx', '#ffad42'), ('Ky', '#5edfe3')):
             artist = self.axes[-1].annotate('', xy=(0, 0), xytext=(0, 0), zorder=7,
                                            arrowprops=dict(arrowstyle='->', color=color, lw=1.8))
             label = self.axes[-1].annotate(text, xy=(0, 0), xytext=(4, 4),

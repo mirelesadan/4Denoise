@@ -14,6 +14,10 @@ with Jupyter. It runs independently of earlier tutorials or microscope data.
 
 ## What You Will Learn
 
+- Preview a spatial sample with `preview_alignment`, check radius and search
+  limits, and distinguish an estimated crop from a scan-wide decision.
+- Review displacement, match quality, excluded fits and residuals using
+  [alignment diagnostics](../guides/visualization.md#preview-beam-alignment).
 - Align a central disk using a local negative-trench template search, fitting
   its radius on a representative mean pattern before matching each pattern.
 - Check center spread against known synthetic motion and a separate centroid
@@ -41,14 +45,24 @@ mean need not equal the constructed radius, and is not presented as a physical
 semiangle measurement. The notebook explains COM, Gaussian, disk, and
 negative-trench choices without claiming one fits every acquisition.
 
+For a fitted radius, inspect `aligned.center_beam_metadata`. Compare
+`reference_center_px` against the **original** mean pattern, not the cropped
+result. `radius_sample_bounds_px` gives the smallest and largest tested
+values. `radius_fit_position` reports `lower`, `upper`, `interior`, or
+`single` for one distinct candidate. An endpoint can mean the real optimum
+was outside the tested range. Inspect the image and change `radius_range`
+if warranted. Widening `search_radius` changes the *location* search instead
+and can select a neighboring spot. Neither a high score nor an interior
+radius proves that the chosen feature is the direct beam.
+
 ## Geometry and Reversibility
 
-Alignment inputs and the explicit `to_polar(center=...)` use absolute
-detector `(row, column)` pixels. The notebook passes the stored alignment
-center explicitly because `to_polar()` defaults to the geometric midpoint.
-Cartesian `rotate_dps()` rotates about that geometric midpoint and expands
-the canvas; it is not the off-center-aware R/Q overlay tool. No R/Q
-calibration is inferred or assigned by this tutorial.
+Alignment, `to_polar()` and Cartesian `rotate_dps()` use the stored beam
+center when available, otherwise the subpixel image midpoint. Pass
+`center=(Ky, Kx)` in absolute detector pixels or `center='midpoint'` to
+override that choice. Cartesian rotation expands the canvas unless
+`reshape=False`. The polar example compares sample sums with pixel-area
+integration. No R/Q calibration is inferred or assigned by this tutorial.
 
 The polar grid uses 48 radial and 180 angular samples, covering 30 original
 detector pixels (7.5 mrad) and 0-360 degrees. Metadata distinguishes radial
@@ -61,9 +75,13 @@ Polar transformation and reconstruction use interpolation and exclude
 unsampled support. A default inverse canvas is `(2*n_r, 2*n_r)`;
 `output_shape='original'` means the canvas passed into `to_polar()`, here
 the aligned canvas. Neither option restores the original detector corners
-or guarantees identical intensities. Beam metadata cleared by conversion is
-not recreated by the inverse. Polar virtual-image sums are sums of polar
-samples, not automatically Jacobian-corrected Cartesian integrals.
+or guarantees identical intensities. When the sampling origin is the
+measured beam and the grid retains all angles down to zero radius, the
+inverse restores the current center. It rescales the radius only if the
+complete disk remains supported. It cannot recover the individual fits.
+
+Polar virtual images sum samples by default. Set `polar_weighting='area'`
+to integrate with polar cell areas in original Cartesian pixel units.
 
 ## Run or Replace the Input
 

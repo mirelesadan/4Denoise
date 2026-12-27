@@ -1,8 +1,8 @@
 """Budgeted transforms from any diffraction source to a saved HDF5 file.
 
-This is not a chunking adapter for global denoisers or scan-axis operations.
-The transform must preserve the leading scan axes and act independently on
-each diffraction pattern. Callers supply the reader factory and transform;
+This is not a chunking adapter for global denoisers. The transform must
+preserve the leading scan axes. A separate reduction pass can provide
+scan-wide statistics. Callers supply the reader factory and transform;
 this module deliberately never imports ``fourdenoise``.
 """
 
@@ -19,10 +19,14 @@ import numpy as np
 from tqdm import tqdm
 
 from fourdenoise_geometry import _transform_geometry
+from fourdenoise_history import _encode_history, _record
+from fourdenoise_intensity import _intensity_stats, _rescale_intensity
 from fourdenoise_io import (
     _HYPERDATA_HDF5_FORMAT, _HYPERDATA_HDF5_VERSION, _write_hdf5_value,
 )
-from fourdenoise_reductions import _working_memory_bytes
+from fourdenoise_reductions import (
+    _block_lengths, _fast_scan_axis, _reduce_diffraction, _source_chunk_slices, _working_memory_bytes,
+)
 from fourdenoise_resampling import _resize_array, _resize_plan, _resize_spec
 
 
@@ -54,7 +58,8 @@ def _pattern_shape(value):
 
 
 def _stream_transform_plan(shape, dtype, output_pattern_shape,
-                           working_memory_mb=None, *, output_dtype=None):
+                           working_memory_mb=None, *, output_dtype=None,
+                           extra_bytes_per_pixel=0):
     """Bound explicit buffers; this is not a process-wide resident RAM limit.
 
     Reserve 64 bytes/source pixel for conversions and spline workspace, and
@@ -91,7 +96,8 @@ def _stream_transform_plan(shape, dtype, output_pattern_shape,
         _ANGULAR_PADDING_BYTES_PER_PIXEL * _MAX_ANGULAR_PADDING_COLUMNS * int(shape[-2])
     )
     fixed_bytes = source_workspace_bytes + output_workspace_bytes + angular_padding_bytes
-    pattern_bytes = 2 * (source_pixels * dtype.itemsize + output_pixels * output_itemsize)
+    pattern_bytes = (2 * (source_pixels * dtype.itemsize + output_pixels * output_itemsize)
+                     + source_pixels * extra_bytes_per_pixel)
     minimum_bytes = fixed_bytes + pattern_bytes
     if budget < minimum_bytes:
         raise ValueError(
@@ -134,11 +140,15 @@ def _scan_chunk_limits(scan_shape, chunk_shape):
     return tuple(min(int(n), size) for n, size in zip(lengths, scan_shape))
 
 
-def _remaining_scan_slices(scan_shape, chunk_shape):
+def _remaining_scan_slices(scan_shape, chunk_shape, fast_axis=-1):
     """Cover the scan exactly once, excluding the already-written origin probe."""
     if len(scan_shape) == 1:
         for start in range(1, scan_shape[0], chunk_shape[0]):
             yield (slice(start, min(start + chunk_shape[0], scan_shape[0])),)
+        return
+    if fast_axis == 0:
+        for pair in _remaining_scan_slices(scan_shape[::-1], chunk_shape[::-1]):
+            yield pair[::-1]
         return
     height, width = scan_shape
     rows, columns = chunk_shape
@@ -161,7 +171,7 @@ def _transformed_block(reader, scan_slices, transform, output_pattern_shape,
     reader._require_open()
     array = np.array(reader._dataset[scan_slices + (slice(None), slice(None))], copy=True)
     block = reader._make_block(array, scan_slices)
-    transformed = transform(block)
+    transformed = transform(block, scan_slices)
     if not isinstance(transformed, reader._hyperdata_type):
         raise TypeError('transform must return a HyperData object.')
     array = transformed.array
@@ -257,6 +267,10 @@ def _stream_resize(reader, destination, shape, domain, method='area', *,
         metadata, reader.shape, full_shape, 'resize', domain=domain, method=plan['method'],
     ))
     metadata['unfold_metadata'] = None
+    metadata['processing_history'] = _encode_history(_record(
+        reader._history, 'resize', dict(domain=domain, shape=shape, method=plan['method']),
+        full_shape, plan['result_dtype'], streamed=True,
+    ))
     temporary = None
     try:
         if atomic:
@@ -285,24 +299,153 @@ def _stream_resize(reader, destination, shape, domain, method='area', *,
             temporary.unlink(missing_ok=True)
 
 
-def _stream_transform(source, destination, *, reader_factory=None, transform,
+def _copy_unfold_metadata(reader, destination):
+    """Copy an intact saved traversal without materializing excluded pixels."""
+    group = reader._dataset.file['metadata']
+    group.copy('unfold_metadata', destination['metadata'])
+    saved = destination['metadata/unfold_metadata']
+    if 'preserved_values_nbytes' not in saved:
+        # Version 1.0 did not record this count. Inspect dataset headers only.
+        size = 0
+        for key in ('original_values', 'excess_values'):
+            if key in saved:
+                entry = saved[key]
+                arrays = entry.values() if isinstance(entry, h5py.Group) else (entry,)
+                size += sum(a.nbytes for a in arrays if isinstance(a, h5py.Dataset))
+        _write_hdf5_value(saved, 'preserved_values_nbytes', size)
+
+
+def _stream_intensity(reader, destination, operation, method, **options):
+    """Build single-pass local or two-pass global intensity transforms."""
+    reader._require_open()
+    if method not in ('global', 'local'):
+        raise ValueError("method must be 'global' or 'local'.")
+    if reader.dtype.kind not in 'biuf':
+        raise ValueError(f'{operation} requires a nonempty, real-valued numeric array.')
+
+    def prepare(source, lengths):
+        stats = None
+        if method == 'global':
+            with tqdm(total=prod(source.scan_shape), desc='Global statistics',
+                      disable=not options.get('progress', True)) as bar:
+                for slices in _source_chunk_slices(source.shape, lengths, _fast_scan_axis(source._dataset)):
+                    array = source._dataset[slices + (slice(None), slice(None))]
+                    current = _intensity_stats(
+                        array, method, operation, origin=None if stats is None else stats.origin,
+                    )
+                    if stats is None:
+                        stats = current
+                    else:
+                        stats.combine(current, operation)
+                    bar.update(prod(array.shape[:-2]))
+                    del array
+
+        def apply(block, slices):
+            return block._spawn(_rescale_intensity(block.array, method, operation, stats))
+
+        return apply
+
+    return _stream_transform(
+        reader, destination, output_pattern_shape=reader.pattern_shape,
+        history_step=(operation, dict(method=method)),
+        prepare=prepare, preserve_unfold=True, extra_bytes_per_pixel=64, **options,
+    )
+
+
+def _stream_alignment(reader, destination, alignment, *, working_memory_mb,
+                      chunk_shape, progress, overwrite, atomic, compression, compression_opts):
+    """Measure a single scan crop before writing aligned blocks and final statistics."""
+    reader._require_open()
+    _stream_destination(reader.filename, destination, overwrite=overwrite, atomic=atomic,
+                        progress=progress, compression=compression)
+    budget = _working_memory_bytes(reader._reader_working_memory(working_memory_mb))
+    limits = _scan_chunk_limits(reader.scan_shape, chunk_shape)
+    is_disk = alignment.method == 'disk'
+    # Include FFT work on a padded search region, local fits and moments.
+    fixed = alignment.workspace_nbytes
+    available = budget - fixed
+    if available < 1:
+        raise ValueError('working_memory_mb is too small for alignment workspace.')
+    plan = _stream_transform_plan(
+        reader.shape, reader.dtype, reader.pattern_shape, available / 1024**2,
+        extra_bytes_per_pixel=128,
+    )
+    fast = _fast_scan_axis(reader._dataset)
+    lengths = _block_lengths(reader.shape, plan['max_patterns'], limits, fast)
+
+    def reference(operation):
+        if operation not in ('mean', 'min', 'max', 'std'):
+            raise ValueError("Streamed radius_operation must be 'mean', 'min', 'max' or 'std'; "
+                             "or supply a fixed radius_reference_dp.")
+        return _reduce_diffraction(reader._dataset, operation, chunk_limits=lengths,
+                                   working_memory_mb=available / 1024**2)
+
+    alignment.configure(reference)
+    cache = None
+    if is_disk or alignment.collect:
+        # Cache only two scalars per position when they fit. Otherwise
+        # remeasure centers from each block during the write pass.
+        cache_bytes = prod(reader.scan_shape) * 2 * np.dtype('float64').itemsize
+        if not alignment.collect and cache_bytes <= min(
+                available // 4, available - plan['fixed_bytes'] - plan['pattern_bytes']):
+            cache = np.empty(reader.scan_shape + (2,))
+            available -= cache_bytes
+            fixed += cache_bytes
+            plan = _stream_transform_plan(
+                reader.shape, reader.dtype, reader.pattern_shape, available / 1024**2,
+                extra_bytes_per_pixel=128,
+            )
+            lengths = _block_lengths(reader.shape, plan['max_patterns'], limits, fast)
+        with tqdm(total=prod(reader.scan_shape), desc='Measuring beam centers', disable=not progress) as bar:
+            for slices in _source_chunk_slices(reader.shape, lengths, fast):
+                block = reader._dataset[slices + (slice(None), slice(None))]
+                centers = alignment.measure(block, slices)
+                if cache is not None:
+                    cache[slices] = centers
+                bar.update(prod(block.shape[:-2]))
+                del block, centers
+        alignment.plan_crop()
+
+    def apply(block, slices):
+        centers = None if cache is None else cache[slices]
+        array = alignment.apply(block.array, centers, slices=slices)
+        return block._spawn(array, center_beam_metadata=None)
+
+    path = _stream_transform(
+        reader, destination, transform=apply, indexed=True,
+        history_step=('alignment', alignment.parameters),
+        output_pattern_shape=alignment.output_shape,
+        working_memory_mb=(_working_memory_bytes(working_memory_mb) - fixed) / 1024**2,
+        chunk_shape=lengths, progress=progress, overwrite=overwrite, atomic=atomic,
+        compression=compression, compression_opts=compression_opts,
+        extra_bytes_per_pixel=128, final_beam=alignment.metadata,
+    )
+    return alignment.result(path)
+
+
+def _stream_transform(source, destination, *, reader_factory=None, transform=None,
                       output_pattern_shape, working_memory_mb=None,
                       hdf5_dataset=None, compression='gzip', compression_opts=4,
-                      overwrite=False, atomic=True, progress=True, chunk_shape=None):
+                      overwrite=False, atomic=True, progress=True, chunk_shape=None,
+                      indexed=False, prepare=None, preserve_unfold=False,
+                      extra_bytes_per_pixel=0, final_beam=None, history_step=None):
     """Write an independent diffraction-pattern transform to disk and return its path.
 
     ``source`` can be an already-open DiffractionSource (borrowed, not closed),
     or a path with a ``reader_factory`` such as ``HyperData.open``.
     ``transform(block)`` must
     return HyperData with unchanged scan axes and the supplied diffraction
-    shape, a stable numeric dtype, and no internal progress bar. Global scan
-    operations and denoisers are not supported. A one-pattern probe discovers
+    shape, a stable numeric dtype, and no internal progress bar. For an indexed
+    transform, pass the global scan slices as the second argument. Alternatively
+    ``prepare(reader, lengths)`` returns such a transform after a bounded
+    reduction pass. A one-pattern probe discovers
     dtype and output metadata; it is written once and released before the next
     read. The memory plan is checked BEFORE any probe read or allocation.
 
     All metadata follows the first transformed block, including the global
     real origin, acquisition, R/Q, reciprocal, polar, cepstral and center-beam
-    fields. Partial-block unfolding undo metadata is always cleared.
+    fields. Only shape-preserving value operations opt in to copying the
+    source's full undo payload directly from disk; partial undo data is ignored.
 
     The budget follows _stream_transform_plan, not an arbitrary callable's
     total RAM use. Source/output arrays stay on disk; only current scan blocks
@@ -316,7 +459,10 @@ def _stream_transform(source, destination, *, reader_factory=None, transform,
     valid destinations. No eager output object is returned.
     """
     opened = not isinstance(source, (str, os.PathLike))
-    if not callable(transform) or (not opened and not callable(reader_factory)):
+    if prepare is not None:
+        if not callable(prepare) or transform is not None:
+            raise TypeError('Supply either a transform or a preparation callback.')
+    elif not callable(transform) or (not opened and not callable(reader_factory)):
         raise TypeError('reader_factory and transform must be callable for path inputs.')
     if opened:
         if not callable(getattr(source, '_require_open', None)):
@@ -338,20 +484,42 @@ def _stream_transform(source, destination, *, reader_factory=None, transform,
         with context as reader:
             effective_memory = reader._reader_working_memory(working_memory_mb)
             chunk_limits = _scan_chunk_limits(reader.scan_shape, chunk_shape)
-            _stream_transform_plan(
+            probe = _stream_transform_plan(
                 reader.shape, reader.dtype, output_pattern_shape, effective_memory,
+                extra_bytes_per_pixel=extra_bytes_per_pixel,
             )
+            if preserve_unfold and output_pattern_shape != reader.pattern_shape:
+                raise ValueError('Cannot preserve unfolding metadata after a geometry change.')
+            fast = _fast_scan_axis(reader._dataset)
+            if prepare is not None:
+                lengths = _block_lengths(reader.shape, probe['max_patterns'], chunk_limits, fast)
+                apply = prepare(reader, lengths)
+            elif indexed:
+                apply = transform
+            else:
+                def apply(block, slices):
+                    return transform(block)
             scan_shape = tuple(map(int, reader.shape[:-2]))
             first_slices = (slice(0, 1),) * len(scan_shape)
-            first = _transformed_block(reader, first_slices, transform, output_pattern_shape)
+            first = _transformed_block(reader, first_slices, apply, output_pattern_shape)
             output_dtype = first.array.dtype
             plan = _stream_transform_plan(
                 reader.shape, reader.dtype, output_pattern_shape, effective_memory,
-                output_dtype=output_dtype,
+                output_dtype=output_dtype, extra_bytes_per_pixel=extra_bytes_per_pixel,
             )
-            plan['chunk_shape'] = tuple(min(a, b) for a, b in zip(plan['chunk_shape'], chunk_limits))
+            lengths = _block_lengths(reader.shape, plan['max_patterns'], chunk_limits, fast)
             metadata = {key: deepcopy(getattr(first, key)) for key in _METADATA_KEYS}
-            metadata['unfold_metadata'] = None
+            # Ordinary pattern transforms already resolve parameters in
+            # HyperData. Record that operation once for the full geometry.
+            if history_step is None:
+                step = first._history[-1]
+                history_step = ((step['operation'], step['parameters'])
+                                if len(first._history) > 1 else ('transform', {}))
+            if final_beam is not None:
+                del metadata['center_beam_metadata']
+            copy_undo = preserve_unfold and reader.has_unfold_metadata
+            if not copy_undo:
+                metadata['unfold_metadata'] = None
             metadata['rq_calibration'] = (
                 deepcopy(first.rq_calibration.to_dict())
                 if first.rq_calibration is not None else None
@@ -370,15 +538,27 @@ def _stream_transform(source, destination, *, reader_factory=None, transform,
                     file, full_shape, output_dtype, metadata, compression, compression_opts,
                     chunks=(1,) * len(scan_shape) + output_pattern_shape,
                 )
+                if copy_undo:
+                    _copy_unfold_metadata(reader, file)
                 del metadata
                 dataset[first_slices + (slice(None), slice(None))] = first.array
                 del first
                 with tqdm(total=prod(scan_shape), desc='Diffraction patterns',
                           disable=not progress) as bar:
                     bar.update(1)
-                    for scan_slices in _remaining_scan_slices(scan_shape, plan['chunk_shape']):
-                        _write_block(dataset, reader, scan_slices, transform, output_pattern_shape)
+                    for scan_slices in _remaining_scan_slices(scan_shape, lengths, fast):
+                        _write_block(dataset, reader, scan_slices, apply, output_pattern_shape)
                         bar.update(prod(selection.stop - selection.start for selection in scan_slices))
+                if final_beam is not None:
+                    _write_hdf5_value(file['metadata'], 'center_beam_metadata', final_beam(),
+                                      compression=compression, compression_opts=compression_opts)
+                # A one-pass alignment knows the final fit counts only now.
+                operation, parameters = history_step
+                steps = _record(reader._history, operation,
+                                parameters() if callable(parameters) else parameters,
+                                full_shape, output_dtype, streamed=True)
+                _write_hdf5_value(file['metadata'], 'processing_history', _encode_history(steps),
+                                  compression=compression, compression_opts=compression_opts)
         if atomic:
             if overwrite:
                 os.replace(temporary_path, destination_path)

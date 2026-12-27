@@ -109,8 +109,10 @@ when several arrays are present; adapt the open call accordingly.
 
 Compatible calibration and archived vendor metadata are distinct. A scan
 rotation field is not automatically R/Q calibration, and a detector offset
-is not automatically the beam center. Current evidence includes actual
-reader-generated EMD/HyperSpy/Ripple fixtures and mini-data workflows, not
-independent validation of every original vendor acquisition. Follow the
+is not automatically the beam center. Compare `HyperData.inspect(path)`
+with a known asymmetric region in the original reader. For instance, a
+tagged py4DSTEM file with stored axes `(Rx, Ry, Qx, Qy)` should yield
+`source.get_dp(y, x).array` equal to `stored[x, y].T`. A square shape
+alone cannot verify this. Follow the
 [reader validation boundary](../guides/io-and-calibration.md#reader-support-and-validation-boundary)
 before trusting new file-specific geometry.

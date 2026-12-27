@@ -531,6 +531,14 @@ class RosettaPureHelpersTests(unittest.TestCase):
             self.assertIsNone(ros._uniform_axis({'axis': np.array(values), 'units': 'nm'}, 3))
         self.assertEqual(ros._uniform_axis({'axis': np.array([10, 8, 6]), 'units': 'nm'}, 3), (-2, 10, 'nm'))
 
+    def test_uniform_float32_and_unsigned_decreasing_axis(self):
+        coords = np.arange(256, dtype=np.float32) * 0.32
+        self.assertAlmostEqual(ros._uniform_axis({'axis': coords}, 256)[0], 0.32)
+        coords[19] += 0.002
+        self.assertIsNone(ros._uniform_axis({'axis': coords}, 256))
+        decreasing = np.array([8, 6, 4, 2], dtype=np.uint16)
+        self.assertEqual(ros._uniform_axis({'axis': decreasing}, 4), (-2, 8, None))
+
     def test_inverse_angstrom_aliases_and_compatible_detector_units(self):
         for unit in ('1/A', 'A^-1', '\u00c5^-1', '1/angstrom', 'angstrom**-1'):
             self.assertEqual(ros._unit_description(unit), ('inverse_length', 1e10))

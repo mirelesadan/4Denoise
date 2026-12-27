@@ -77,6 +77,10 @@ intensities = data.get_intensities(
 print(centers.shape, intensities.shape)
 ```
 
+The DEMO also overlays several center estimates on the same spot. Use
+[the comparison guide](../guides/peaks-and-strain.md#compare-center-estimators)
+to inspect agreement and missing measurements before selecting an estimator.
+
 ## Fit a Relative Strain Map
 
 The reference below is the mean of refined peak positions from a selected

@@ -117,6 +117,10 @@ def f_element(q, element):
 def eDiff_ScatteringVector(k, qx, qy, phi, theta):
     """Construct scattering vectors from Ewald-sphere intersections.
 
+    These are physical Cartesian vector components, not array indices.
+    4Denoise indexes diffraction patterns in ``(Ky, Kx)`` order; convert
+    units, origin, axis direction and order before indexing a detector.
+
     Parameters
     ----------
     k : float

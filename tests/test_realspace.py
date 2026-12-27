@@ -49,6 +49,43 @@ class RealSpaceTests(unittest.TestCase):
             self.image.set_scale('um', float('nan'))
         self.assertEqual((self.image.units, self.image.conv_factor), before)
 
+    def test_scale_changes_convert_or_explicitly_replace_the_origin(self):
+        self.image.set_scale('A', (20, 30))
+        np.testing.assert_allclose(self.image.origin, (100, 200))
+        with self.assertRaisesRegex(ValueError, 'real_origin'):
+            self.image.set_scale('instrument', 5)
+        self.assertEqual(self.image.units, 'A')
+        self.image.set_scale('instrument', 5, origin=(10, 90))
+        self.assertEqual(self.image.origin, (10, 90))
+
+    def test_negative_steps_are_not_merged_when_spacing_is_in_meters(self):
+        flipped = fd.HyperData(
+            np.ones((4, 4, 3, 5)), real_units='m', real_conv_factor=2e-10,
+            real_origin=(1e-9, 2e-9), flip_axis=0,
+        )
+        np.testing.assert_allclose(flipped.real_conv_factor, (-2e-10, 2e-10), atol=0)
+        resized = flipped.resize((2, 2), 'real')
+        np.testing.assert_allclose(resized.real_conv_factor, (-4e-10, 4e-10), atol=0)
+        np.testing.assert_allclose(resized.real_origin, (1.5e-9, 2.1e-9), atol=0)
+        resized.set_real_scale('nm', (-0.4, 0.4))
+        np.testing.assert_allclose(resized.real_origin, (1.5, 2.1))
+        resized.set_real_scale('scan units', 2, real_origin=(7, -8))
+        self.assertEqual(resized.real_origin, (7, -8))
+
+    def test_decimal_selection_includes_only_centers_in_the_half_open_interval(self):
+        scan = np.arange(10.0).reshape(10, 1, 1, 1)
+        for flip in (None, 0):
+            data = fd.HyperData(scan, real_units='nm', real_conv_factor=0.1, flip_axis=flip)
+            image = data.virtual_image(mask=np.ones((1, 1)), show=False)
+            for bounds, expected in [((0.3, 0.7), [3, 4, 5, 6]), ((0.301, 0.699), [4, 5, 6])]:
+                crop = data.crop(ylim=bounds, real_limit_units='calibrated')
+                image_crop = image.crop(ylim=bounds, selection_units='calibrated')
+                mean = data.get_dp(y=bounds, operation='mean', selection_units='calibrated')
+                actual_order = expected if flip is None else expected[::-1]
+                np.testing.assert_array_equal(crop.array.ravel(), actual_order)
+                np.testing.assert_array_equal(image_crop.array.ravel(), actual_order)
+                np.testing.assert_array_equal(mean.array, np.mean(expected))
+
     def test_flip_preserves_physical_scan_coordinates(self):
         source = np.arange(3 * 4 * 2 * 2).reshape(3, 4, 2, 2)
         flipped = fd.HyperData(

@@ -1,8 +1,11 @@
 """Standalone HDF5 serialization, dataset selection, and schema reading."""
 
+from math import prod, isqrt
+from numbers import Integral
 from pathlib import Path
 import h5py
 import numpy as np
+from fourdenoise_axes import _axis_names, _axis_permutation, _labeled_order, _uniform_coordinate_step
 from fourdenoise_traversals import _unfold_payload_arrays
 
 
@@ -14,6 +17,184 @@ _HYPERDATA_HDF5_VERSION = '1.1'
 
 
 _HYPERDATA_HDF5_READABLE_VERSIONS = ('1.0', '1.1')
+
+
+def _validate_raw_dimensions(value, name, allowed_lengths):
+    """Normalize user-specified raw dimensions without silently rounding."""
+    try:
+        dimensions = tuple(value)
+    except TypeError as exc:
+        raise ValueError(
+            f"{name} must contain {allowed_lengths} positive integer dimensions."
+        ) from exc
+    if (
+        len(dimensions) not in allowed_lengths
+        or any(
+            not isinstance(size, Integral)
+            or isinstance(size, (bool, np.bool_))
+            or size <= 0
+            for size in dimensions
+        )
+    ):
+        raise ValueError(
+            f"{name} must contain {allowed_lengths} positive integer dimensions."
+        )
+    return tuple(map(int, dimensions))
+
+
+def _raw_layout(fname, raw_shape, raw_dtype, raw_order, trim_meta, trim_dims, dp_dims=(128, 130)):
+    """Check raw byte layout and trimming without allocating or reading pixels."""
+    try:
+        dtype = np.dtype(raw_dtype)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid raw_dtype {raw_dtype!r}.") from exc
+    if dtype.kind not in 'biufc':
+        raise ValueError("raw_dtype must be a numeric or boolean dtype.")
+    if raw_order not in ('C', 'F'):
+        raise ValueError("raw_order must be 'C' or 'F'.")
+    if trim_meta is not None and not isinstance(trim_meta, (bool, np.bool_)):
+        raise ValueError("trim_meta must be a boolean or None.")
+
+    explicit_raw_shape = raw_shape is not None
+    if explicit_raw_shape:
+        raw_shape = _validate_raw_dimensions(
+            raw_shape, 'raw_shape', (2, 3, 4),
+        )
+    else:
+        columns, rows = _validate_raw_dimensions(dp_dims, 'dp_dims', (2,))
+
+    file_size = Path(fname).stat().st_size
+    if file_size % dtype.itemsize:
+        raise ValueError(
+            f"Raw file has {file_size} bytes, not a multiple of "
+            f"raw_dtype item size {dtype.itemsize}."
+        )
+    if raw_shape is None:
+        frame_elements = rows * columns
+        n_elements = file_size // dtype.itemsize
+        if n_elements % frame_elements:
+            raise ValueError(
+                "Raw file size is not divisible by dp_dims; specify the "
+                "correct dp_dims or raw_shape."
+            )
+        n_patterns = n_elements // frame_elements
+        scan_side = isqrt(n_patterns)
+        if scan_side == 0 or scan_side * scan_side != n_patterns:
+            raise ValueError(
+                "Raw scan is not square; specify raw_shape=(Ry, Rx, Ky, Kx)."
+            )
+        raw_shape = (scan_side, scan_side, rows, columns)
+
+    expected_size = prod(raw_shape) * dtype.itemsize
+    if file_size != expected_size:
+        raise ValueError(
+            f"Raw file has {file_size} bytes but raw_shape={raw_shape} "
+            f"and raw_dtype={dtype} require {expected_size} bytes."
+        )
+
+
+    if trim_meta is None:
+        trim_meta = False
+        if not explicit_raw_shape:
+            trim_dims = _validate_raw_dimensions(trim_dims, 'trim_dims', (2,))
+            trim_meta = all(
+                size <= limit for size, limit in zip(trim_dims, raw_shape[-2:])
+            )
+    if trim_meta:
+        trim_dims = _validate_raw_dimensions(trim_dims, 'trim_dims', (2,))
+        if any(size > limit for size, limit in zip(trim_dims, raw_shape[-2:])):
+            raise ValueError(
+                "trim_dims must contain two positive sizes no larger than "
+                f"the raw detector shape {raw_shape[-2:]}."
+            )
+    shape = raw_shape[:-2] + trim_dims if trim_meta else raw_shape
+    return dtype, raw_shape, shape
+
+
+_MAT_NUMERIC_CLASSES = frozenset({
+    'double', 'single', 'int8', 'uint8', 'int16', 'uint16',
+    'int32', 'uint32', 'int64', 'uint64', 'logical',
+})
+
+
+def _format_mat_variable_listing(variables):
+    """List MATLAB variables without loading their array contents."""
+    if not variables:
+        return '  (no variables found)'
+    return '\n'.join(
+        f'  {name}: shape={shape}, class={matlab_class}'
+        for name, shape, matlab_class in variables
+    )
+
+
+def _mat_layout(path, mat_variable=None):
+    """Inspect one numeric variable in a pre-v7.3 MAT file without loading it."""
+    from scipy import io
+
+    if mat_variable is not None:
+        if not isinstance(mat_variable, (str, Path)):
+            raise TypeError("mat_variable must be a string or pathlib.Path.")
+        mat_variable = str(mat_variable)
+        if not mat_variable:
+            raise ValueError("mat_variable must name a MATLAB variable.")
+
+    try:
+        variables = io.whosmat(str(path))
+    except Exception as exc:
+        raise ValueError(
+            f"Could not inspect '{path}' as a MATLAB MAT file: {exc}"
+        ) from exc
+
+    candidates = [
+        info for info in variables
+        if len(info[1]) >= 2 and info[2] in _MAT_NUMERIC_CLASSES
+    ]
+    if mat_variable is None:
+        if not candidates:
+            raise ValueError(
+                f"No numeric array with at least 2 dimensions was found in "
+                f"'{path}'.\nAvailable variables:\n"
+                f"{_format_mat_variable_listing(variables)}"
+            )
+        if len(candidates) > 1:
+            raise ValueError(
+                f"{len(candidates)} numeric multidimensional variables were "
+                f"found in '{path}'. Select one with "
+                "HyperData(filename, mat_variable='name').\n"
+                f"Candidate variables:\n{_format_mat_variable_listing(candidates)}"
+            )
+        mat_variable = candidates[0][0]
+    else:
+        selected = next(
+            (info for info in variables if info[0] == mat_variable), None
+        )
+        if selected is None:
+            raise KeyError(
+                f"MATLAB variable '{mat_variable}' was not found in "
+                f"'{path}'.\nAvailable variables:\n"
+                f"{_format_mat_variable_listing(variables)}"
+            )
+        if selected[2] not in _MAT_NUMERIC_CLASSES:
+            raise TypeError(
+                f"MATLAB variable '{mat_variable}' has non-numeric class "
+                f"{selected[2]!r}."
+            )
+        if len(selected[1]) < 2:
+            raise ValueError(
+                f"MATLAB variable '{mat_variable}' has fewer than 2 dimensions."
+            )
+    return next(info for info in candidates if info[0] == mat_variable)
+
+
+def _is_native_emd(path):
+    """Route only HDF5 files with an actual tagged DataCube to the native reader."""
+    if not path.is_file() or not h5py.is_hdf5(path):
+        return False
+    with h5py.File(path, 'r') as file:
+        if _emd_string(file.attrs.get('emd_group_type')) != 'file':
+            return False
+        return bool(file.visititems(lambda name, obj: True if isinstance(obj, h5py.Dataset)
+                                     and _is_py4dstem_cube(obj) else None))
 
 
 def _decode_hdf5_value(value):
@@ -272,16 +453,183 @@ def _format_hdf5_dataset_listing(dataset_info):
     )
 
 
+def _emd_string(value):
+    """Read an EMD string only when the HDF5 value is a UTF-8 scalar."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        try:
+            return value.decode('utf-8')
+        except UnicodeDecodeError:
+            pass
+    return None
+
+
+def _is_py4dstem_cube(dataset):
+    """Identify an EMD 1.0 DataCube by its schema, not its path or size."""
+    return (
+        dataset.ndim == 4 and dataset.dtype.kind in 'biufc'
+        and dataset.name.rsplit('/', 1)[-1] == 'data'
+        and _emd_string(dataset.file.attrs.get('emd_group_type')) == 'file'
+        and _emd_string(dataset.parent.attrs.get('emd_group_type')) == 'array'
+        and _emd_string(dataset.parent.attrs.get('python_class')) == 'DataCube'
+    )
+
+
+def _emd_scalar(group, key):
+    """Read only scalar metadata, leaving arrays and unrelated objects alone."""
+    node = group.get(key) if group is not None else None
+    if isinstance(node, h5py.Dataset) and node.shape == ():
+        value = node[()]
+        if isinstance(value, (bytes, str)):
+            return _emd_string(value)
+        if isinstance(value, np.generic) and value.dtype.kind in 'iuf':
+            return value.item()
+    return None
+
+
+def _py4dstem_calibration(dataset):
+    """Find the Calibration record attached to this cube's EMD tree."""
+    root = dataset.parent
+    while root.name != '/' and _emd_string(root.attrs.get('emd_group_type')) != 'root':
+        root = root.parent
+    if root.name == '/':
+        return None
+    calibration = root.get('metadatabundle/calibration')
+    if (not isinstance(calibration, h5py.Group) or
+            _emd_string(calibration.attrs.get('python_class')) != 'Calibration'):
+        return None
+    targets = calibration.get('_target_paths')
+    if isinstance(targets, h5py.Group):
+        # py4DSTEM stores rooted paths relative to the EMD root, e.g. '/datacube'.
+        relative_path = dataset.parent.name[len(root.name):]
+        if not any(_emd_scalar(targets, key) == relative_path for key in targets):
+            return None
+    elif targets is not None:
+        return None
+    else:
+        # Without registered targets only an unambiguous, single-cube tree can
+        # associate the record with its data (other trees in the file are independent).
+        cubes = []
+
+        def collect_cube(name, node):
+            if isinstance(node, h5py.Dataset) and _is_py4dstem_cube(node):
+                cubes.append(name)
+
+        root.visititems(collect_cube)
+        if len(cubes) != 1:
+            return None
+    return calibration
+
+
+def _hdf5_layout(dataset, axis_order=None):
+    """Resolve the storage permutation once for eager, lazy and header access."""
+    is_cube = _is_py4dstem_cube(dataset)
+    names = tuple(dim.label or None for dim in dataset.dims)
+    if is_cube:
+        dims = [dataset.parent.get(f'dim{i}') for i in range(4)]
+        names = tuple((_emd_string(d.attrs.get('name')) if isinstance(d, h5py.Dataset)
+                       else None) or names[i] for i, d in enumerate(dims))
+    if axis_order is not None:
+        order = _axis_permutation(dataset.ndim, axis_order)
+        order_source = 'explicit'
+    else:
+        order = _labeled_order(names)
+        order_source = 'axis labels' if order is not None else 'assumed storage order'
+        if order is None:
+            order = tuple(range(dataset.ndim))
+    if not is_cube and not any(names) and axis_order is None:
+        return order, {}
+    acquisition = {
+        'format': 'py4DSTEM' if is_cube else 'HDF5', 'dataset_path': dataset.name,
+        'source_path': str(Path(dataset.file.filename).resolve()),
+        'axis_names': names, 'source_shape': tuple(dataset.shape),
+        'axis_order': order, 'effective_axes': _axis_names(dataset.ndim),
+        'axis_order_source': order_source,
+    }
+    if dataset.ndim == 4:
+        acquisition['scan_shape'] = tuple(dataset.shape[i] for i in order[:2])
+    if is_cube:
+        return order, _py4dstem_metadata(dataset, acquisition, [dims[i] for i in order])
+    return order, {'acquisition_metadata': acquisition}
+
+
+def _py4dstem_metadata(dataset, acquisition, dims):
+    """Read only the selected DataCube's calibration, in analysis-axis order."""
+    calibration = _py4dstem_calibration(dataset)
+    order = acquisition['axis_order']
+    notes = acquisition['calibration_notes'] = []
+    provenance = acquisition['calibration_sources'] = {}
+    convergence = _emd_scalar(calibration, 'convergence_semiangle_mrad')
+    if isinstance(convergence, (int, float)) and np.isfinite(convergence) and convergence > 0:
+        acquisition['convergence_semiangle_mrad'] = float(convergence)
+    metadata = {'acquisition_metadata': acquisition}
+    for domain, prefix, first in [('real', 'R', 0), ('reciprocal', 'Q', 2)]:
+        axis_dims = dims[first:first + 2]
+        if all(d is None for d in axis_dims):
+            # The calibration record supplies an isotropic magnitude when no
+            # dimension vectors were written for this domain.
+            unit = _emd_scalar(calibration, f'{prefix}_pixel_units')
+            size = _emd_scalar(calibration, f'{prefix}_pixel_size')
+            if (isinstance(unit, str) and unit.strip() and
+                    isinstance(size, (int, float))
+                    and np.isfinite(size) and size > 0):
+                metadata[f'{domain}_units'] = unit
+                metadata[f'{domain}_conv_factor'] = float(size)
+                provenance[domain] = calibration.name
+            continue
+        # EMD stores uniform axes as [origin, second coordinate], or writes
+        # the complete coordinate vector. Match each against its *stored* axis.
+        descriptions = []
+        for i, dim in enumerate(axis_dims, start=first):
+            if (not isinstance(dim, h5py.Dataset) or dim.ndim != 1 or dim.dtype.kind not in 'iuf'
+                    or dim.size < 2 or dim.size not in (2, dataset.shape[order[i]])):
+                break
+            unit = _emd_string(dim.attrs.get('units'))
+            coords = dim[()]
+            step = _uniform_coordinate_step(coords)
+            if not isinstance(unit, str) or not unit.strip() or step is None:
+                break
+            descriptions.append((unit.strip(), step, float(coords[0])))
+        if len(descriptions) != 2 or descriptions[0][0] != descriptions[1][0]:
+            notes.append(f'{domain}: missing, nonuniform or inconsistent dimension vectors.')
+            continue
+        (unit, step0, origin0), (_, step1, origin1) = descriptions
+        acquisition[f'{domain}_axis_steps'] = (step0, step1)
+        acquisition[f'{domain}_axis_offsets'] = (origin0, origin1)
+        acquisition[f'{domain}_axis_units'] = unit
+        provenance[domain] = tuple(dim.name for dim in axis_dims)
+        if domain == 'real':
+            metadata['real_units'] = unit
+            metadata['real_conv_factor'] = step0 if step0 == step1 else (step0, step1)
+            metadata['real_origin'] = (origin0, origin1)
+        elif np.isclose(abs(step0), abs(step1), rtol=1e-6, atol=0):
+            metadata['reciprocal_units'] = unit
+            metadata['reciprocal_conv_factor'] = abs(step0)
+        else:
+            notes.append('reciprocal: unequal Ky and Kx spacing; using detector pixels.')
+    acquisition['detector_coordinate_policy'] = (
+        'Detector offsets and signs are descriptive. No beam or R/Q calibration inferred.'
+    )
+    return metadata
+
+
 def _select_hdf5_dataset(file, dataset_path=None, *,
-                         selector_name='hdf5_dataset', exclude_internal=False):
+                         selector_name='hdf5_dataset', exclude_internal=False,
+                         list_ambiguous=False):
     """Select a numeric dataset without loading it into memory."""
     if _decode_hdf5_value(file.attrs.get('fourdenoise_format')) == _PEAK_SCAN_HDF5_FORMAT:
         raise ValueError('This file contains a peak collection; use PeakScanResult.load(...) instead of HyperData.')
     path = Path(file.filename)
     dataset_info = []
+    emd_cubes = []
+    detect_cubes = (dataset_path is None and selector_name == 'hdf5_dataset' and
+                    _emd_string(file.attrs.get('emd_group_type')) == 'file')
 
     def _collect_dataset(name, obj):
         if isinstance(obj, h5py.Dataset):
+            if detect_cubes and _is_py4dstem_cube(obj):
+                emd_cubes.append('/' + name)
             dataset_info.append({
                 'path': f'/{name}', 'shape': tuple(obj.shape),
                 'ndim': obj.ndim, 'dtype': str(obj.dtype),
@@ -329,6 +677,14 @@ def _select_hdf5_dataset(file, dataset_path=None, *,
             )
         return selected
 
+    if len(emd_cubes) == 1:
+        return file[emd_cubes[0]]
+    if len(emd_cubes) > 1:
+        if list_ambiguous:
+            return [item for item in dataset_info if item['path'] in emd_cubes]
+        raise ValueError(f"Multiple py4DSTEM DataCubes in '{path}'. Select one with "
+                         f"hdf5_dataset. Candidate paths:\n" + '\n'.join(emd_cubes))
+
     candidates = [
         info for info in dataset_info
         if info['is_candidate'] and (
@@ -346,6 +702,8 @@ def _select_hdf5_dataset(file, dataset_path=None, *,
             f"No numeric dataset with at least 2 dimensions was found "
             f"in '{path}'.\nAvailable datasets:\n{listing}"
         )
+    if list_ambiguous:
+        return candidates
     listing = _format_hdf5_dataset_listing(candidates)
     raise ValueError(
         f"{len(candidates)} numeric multidimensional datasets were "
@@ -355,7 +713,7 @@ def _select_hdf5_dataset(file, dataset_path=None, *,
     )
 
 
-def _read_hdf5_file(filename, dataset_path=None):
+def _read_hdf5_file(filename, dataset_path=None, *, return_metadata=False, axis_order=None):
     """Load a selected generic HDF5 dataset into a NumPy array."""
     path = Path(filename).expanduser()
     if not path.exists():
@@ -364,6 +722,9 @@ def _read_hdf5_file(filename, dataset_path=None):
         raise ValueError(f"'{path}' is not a file.")
     try:
         with h5py.File(path, 'r') as file:
-            return _select_hdf5_dataset(file, dataset_path)[()]
+            dataset = _select_hdf5_dataset(file, dataset_path)
+            order, metadata = _hdf5_layout(dataset, axis_order)
+            array = dataset[()].transpose(order)
+            return (array, metadata) if return_metadata else array
     except OSError as exc:
         raise ValueError(f"Could not open '{path}' as an HDF5 file.") from exc

@@ -16,6 +16,7 @@ from scipy import ndimage
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 import fourdenoise as fd
+import fourdenoise_braggness as braggness
 
 if Path(fd.__file__).resolve() != REPOSITORY_ROOT / 'fourdenoise.py':
     raise ImportError(f'Test imported the wrong fourdenoise.py: {fd.__file__}')
@@ -67,14 +68,27 @@ class BraggnessTests(unittest.TestCase):
         patterns[0, 3, 5] = 80  # Inner-excluded peak affects the neighboring residual.
         patterns[0, 2, 5] = 12
         options = dict(self.options, annulus=(1, 4), sigma=2)
-        with mock.patch.object(fd, 'gaussian_filter', wraps=ndimage.gaussian_filter) as filtering:
+        with mock.patch.object(braggness, 'gaussian_filter', wraps=ndimage.gaussian_filter) as filtering:
             result = fd.HyperData(patterns).get_braggness(**options)
-        self.assertEqual(filtering.call_count, 2)
+        self.assertEqual(filtering.call_count, 1)
         for call in filtering.call_args_list:
-            self.assertEqual(call.args[0].shape, (7, 11))
-            self.assertEqual(call.kwargs, dict(sigma=2.0, mode='reflect', truncate=4.0))
+            self.assertEqual(call.args[0].shape, (2, 7, 11))
+            self.assertEqual(call.kwargs, dict(sigma=2.0, axes=(-2, -1), mode='reflect', truncate=4.0))
         self.assertEqual(result.score[0], reference(patterns[0], **options))
         self.assertEqual(result.score[1], 0)
+
+    def test_transposed_batches_match_single_pattern_for_every_budget(self):
+        rng = np.random.default_rng(118)
+        raw = rng.uniform(0.02, 1e3, (10, 9, 11, 7))
+        for dtype in (np.uint16, np.float32, np.float64):
+            with self.subTest(dtype=dtype):
+                data = raw.astype(dtype).transpose(1, 0, 3, 2)
+                result = fd.HyperData(data).get_braggness(**self.options)
+                one = fd.HyperData(data).get_braggness(**self.options, working_memory_mb=0.006)
+                np.testing.assert_array_equal(result.score, one.score)
+                for index in np.ndindex(data.shape[:2]):
+                    dp = data[index].astype(float) if dtype == np.uint16 else data[index]
+                    self.assertEqual(result.score[index], reference(dp, **self.options))
 
     def test_half_open_annulus_on_asymmetric_rectangular_detector(self):
         options = dict(annulus=(1, 2), center=(1, 2), sigma=1, top_pixels=8, denominator_floor=1)

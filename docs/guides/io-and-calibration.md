@@ -11,6 +11,73 @@ output sizes; opening a file lazily does not make all methods lazy.
 For a guided notebook with generated NumPy/HDF5/MATLAB/raw examples, use
 [Tutorial 1: Loading and calibration](../tutorials/loading-and-calibration.md).
 
+## Inspect Before Loading
+
+Use `HyperData.inspect` with the same path and reader options you intend
+to use for `open`. Native inspection reads the header, axis vectors and
+metadata, not the detector tensor or stored undo arrays. No file stays open.
+
+```python
+from fourdenoise import HyperData
+
+info = HyperData.inspect("scan.hdf5")
+if "candidates" in info:
+    print(info["selector"], info["candidates"])  # select a dataset, then inspect it
+else:
+    print(info["stored_axes"], "->", info["effective_axes"])
+    print(info["stored_shape"], "->", info["shape"], info["dtype"])
+    print(info["nbytes"] / 2**30, "GiB", info["lazy_supported"])
+    print(info["axis_order"], info["axis_order_source"])
+    print(info["calibration_sources"], info["calibration_notes"])
+    print(info["center_px"], info["center_source"], info["rq_calibration"])
+```
+
+`print_info=True` prints all available fields and still returns the dictionary.
+`nbytes` counts the effective uncompressed numerical array, not peak RAM or
+space required by undo payloads. For pre-v7.3 MATLAB files the class-based
+estimate is marked `nbytes_is_estimate`. Only v7.3 supports native lazy MAT
+access. Some external readers may read metadata or chunks during discovery.
+
+## py4DSTEM DataCubes in HDF5
+
+The native reader recognizes tagged py4DSTEM DataCubes in HDF5 and EMD.
+One tagged 4D cube can be selected automatically even when the file also
+holds auxiliary images. Multiple cubes require `hdf5_dataset`. Complete
+axis labels are normalized to `(Ry, Rx, Ky, Kx)` on eager and lazy reads.
+External `Qy` and `Qx` labels mean `Ky` and `Kx` at this boundary only.
+
+For example, a file labeled `(Rx, Ry, Qx, Qy)` uses permutation
+`(1, 0, 3, 2)`. The pattern returned by `source.get_dp(y, x)` corresponds
+to `stored[x, y].T`. Even when both grids are square, a transpose changes
+which physical position or peak is being measured.
+
+```python
+from fourdenoise import HyperData
+
+data = HyperData("scan.hdf5")
+mean_dp = data.get_dp(operation="mean")
+semiangle_mrad = data.acquisition_metadata.get("convergence_semiangle_mrad")
+
+with HyperData.open("scan.hdf5") as source:
+    regional_mean = source.get_dp(y=(10, 20), x=(15, 30), operation="mean")
+```
+
+The acquisition record keeps the original `axis_names`, `source_shape`,
+`axis_order` and optional convergence semiangle in milliradians. Compatible
+calibration fields are imported from the selected cube's calibration bundle
+or uniform axis vectors. Unequal detector spacing cannot be represented by
+a single reciprocal scale; inspect the notes before using calibrated radii.
+Detector offsets and acquisition angles are not a beam fit or R/Q calibration.
+
+**Migrating an existing analysis:** remove any manual transpose that the
+reader now performs. To reproduce an older storage-order workflow, pass
+`axis_order=(0, 1, 2, 3)` to `HyperData`, `HyperData.open` or
+`HyperData.inspect`. That explicit override assigns axis roles; it does
+not verify the physical orientation. Plain unlabeled HDF5 and NumPy arrays
+retain their stored order. Partial or conflicting recognized labels need
+an explicit permutation. A saved `.4denoise` already has an analysis layout,
+so it cannot be reinterpreted with `axis_order`.
+
 ## Raw Detector Data
 
 For a binary file with known layout, provide the full stored shape and dtype:
@@ -105,10 +172,13 @@ preserve it. Older saved files without this field load with an empty dictionary.
 `HyperData(path)` loads a selected dataset eagerly. Use `HyperData.open(path)`
 instead when a nonempty 3D stack or 4D scan should stay on disk. It returns a
 read-only `DiffractionSource` inside a `with` block. Supported sources are
-memory-mapped `.npy` arrays, generic `.h5`/`.hdf5`/`.hdf` files, and saved
-`.4denoise` files. Other microscopy formats can use the optional RosettaSciIO
-backend described below. `HyperData(path)` remains the native eager loader;
-use `open(...).load()` when importing a RosettaSciIO file into RAM.
+memory-mapped `.npy` and `.raw` arrays, generic `.h5` / `.hdf5` / `.hdf` files,
+tagged py4DSTEM `.emd`, MATLAB v7.3 (`mat_variable`), and saved
+`.4denoise` files. Pass the same `raw_shape`, `raw_dtype`, `raw_order` and
+trimming options to `inspect`, `open` and the eager constructor. Older
+MAT files can be inspected and loaded eagerly but not opened lazily.
+Other microscopy formats can use the optional RosettaSciIO backend below;
+use `open(...).load()` to bring those files into RAM.
 
 When generic HDF5 has multiple datasets, pass `hdf5_dataset="/entry/data"`.
 Saved HyperData files automatically use `/array`. NumPy files contain one
@@ -265,6 +335,7 @@ Reader availability is distinct from independent acquisition validation:
 | Path | Current evidence | What is not implied |
 | --- | --- | --- |
 | Native NumPy, generic HDF5, saved HyperData | Regression tests cover slicing, reductions, metadata, streamed transforms, and peak extraction | Generic HDF5 attributes are not automatically understood as vendor calibration |
+| Native tagged py4DSTEM DataCubes | Labeled-axis regression fixtures and read-only comparisons with stored detector pixels from eight 4 GiB HDF5 exports; a virtual image and Braggness were checked against direct sums and residuals on sampled patterns | Verifies the reader's interpretation of those labels, not the microscope orientation, beam center or physical scale |
 | Rosetta EMD, HyperSpy, Ripple | Optional tests exercise the actual installed reader/writer plugins and generated fixtures | Every instrument-specific variant has not been validated |
 | Experimental mini data through NumPy and generated EMD | Streamed peaks agree with the eager detector; disk-output and metadata paths have been smoke-tested | The generated EMD is not an original microscope acquisition |
 | Other enabled lazy plugins | Registry/adapter contracts are covered, including selection, axes, ownership, and budgets | Digital Micrograph, EMPAD, FEI, MRC, Blockfile, Quantum Detector, TIFF, and TVIPS acquisitions still need file-specific verification |
@@ -287,10 +358,10 @@ with HyperData.open("scan.dm4") as source:
     data = source.load(max_memory_mb=4096, working_memory_mb=64)
 ```
 
-`backend="auto"` uses native readers for `.npy` and native/generic HDF5
-extensions, and RosettaSciIO otherwise. To interpret vendor-specific HDF5
-metadata, select the Rosetta backend explicitly rather than treating the file
-as an arbitrary HDF5 array:
+`backend="auto"` prefers native NumPy, raw, MAT and HDF5 readers. An
+`.emd` file with a native py4DSTEM cube uses that reader; other `.emd`
+variants use the optional backend. For a different vendor layout, explicitly
+choose a RosettaSciIO reader rather than assuming a generic HDF5 array:
 
 ```python
 with HyperData.open("vendor.hdf5", backend="rosetta", reader="hspy") as source:
@@ -314,8 +385,9 @@ reader result list, including thumbnails, not a renumbered candidate list.
 `dataset_path` belong in `reader_kwargs` when supported.
 
 Axis dictionaries are interpreted using `index_in_array`, not their list
-order. Automatic mapping requires explicit `Ry/Rx/Ky/Kx` labels, or clear
-navigation/signal roles plus y/x names. Ambiguous axes raise an error showing
+order. Automatic mapping requires explicit `Ry/Rx/Ky/Kx` labels (including
+external Q aliases), or clear navigation/signal roles plus y/x names.
+Ambiguous axes raise an error showing
 their labels and navigation flags. Confirm the raw storage layout before
 specifying `axis_order`; do not assume row-major storage proves a physical
 y/x assignment.
@@ -425,8 +497,9 @@ keeps returned patterns and chunks independent of those resources.
 
 Disk-backed sources also support [streamed peak extraction](peaks-and-strain.md#peak-extraction-from-disk-backed-sources)
 with ragged coordinates, optional integrated intensities and incremental
-numeric peak-file output. Peak files have their own schema and load with
-`PeakScanResult.load`, not `HyperData(path)`.
+numeric peak-file output. Peak files have their own schema. Use
+`PeakDiagnostics.load` for maps only or `PeakScanResult.load` for all
+peaks, not `HyperData(path)`.
 
 An opened source can process a complete dataset into a saved `.4denoise`
 file without a complete numerical input or output array in RAM. The same
@@ -460,9 +533,52 @@ bounded access; `HyperData(path)` intentionally loads it into RAM. Sources
 remain open after the method returns or raises. The enclosing `with` block
 still owns their lifetime, and neither pixels nor source metadata are mutated.
 
-`to_polar`/`to_cartesian`/`remove_bg` process independent patterns with one
-optional progress bar. `resize` uses global coordinates rather than resampling
-each block separately. `working_memory_mb` defaults to 256 MiB and budgets
+### Choose a Scan-Wide or Per-Pattern Operation
+
+The destination always contains the full processed scan. The memory budget
+changes the reads, not the meaning of a global statistic.
+
+| Source method | Passes over pixels | Interpretation |
+| --- | --- | --- |
+| `clip`, `block_direct_beam`, `remove_bg`, `rotate_dps` | One | Applies the requested mask, fixed background or detector transform |
+| `normalize("local")`, `standardize("local")` | One | A separate intensity scale for each pattern; constants become zero |
+| `normalize("global")`, `standardize("global")` | Two | One set of extrema or moments across all positions, then writing |
+| `alignment(method="com")` | One by default, two with diagnostics or scan-wide screening | Center of mass in the selected window |
+| `alignment(method="disk")` | Two, plus one if computing a radius reference | Measure all centers, then apply the common crop and subpixel shifts |
+| `denoise("median", window_size=(3, 3))` | One | Independent 2D filters, never 3D neighborhoods or a global decomposition |
+
+```python
+with HyperData.open("scan.hdf5") as source:
+    aligned = source.alignment(
+        method="disk", r_center=10, fit_radius=True, radius_range=(8, 12),
+        search_radius=5, destination="aligned.4denoise", working_memory_mb=64,
+    )
+
+with HyperData.open(aligned) as source:
+    scores = source.get_braggness(annulus=(15, 45), working_memory_mb=64)
+    filtered = source.denoise(
+        "median", window_size=(3, 3), destination="filtered.4denoise",
+        working_memory_mb=64,
+    )
+```
+
+Choose radii in detector pixels after inspecting the pattern. Passing an
+explicit `radius_reference_dp` avoids the reference pass. If center storage
+exceeds the budget, ordinary disk alignment recomputes centers during writing.
+Review a sample first with `source.preview_alignment(n_samples=25, ...)`.
+For `return_diagnostics=True` the return is `(path, diagnostics)`.
+Diagnostics and explicit rejection require scan-wide fit storage. If it
+cannot fit, increase the budget or omit these options rather than screening
+each block independently. The saved dataset contains beam summary metadata,
+not the per-position diagnostic arrays. See
+[beam checks](visualization.md#preview-beam-alignment).
+Use the resulting beam metadata for later detector placement. A 3D median,
+BM4D, scan-domain filter or tensor decomposition requires an in-memory
+`HyperData.denoise` call, not a series of independent block fits.
+
+`to_polar`, `to_cartesian` and `remove_bg` process independent patterns.
+`resize` uses global coordinates rather than resampling each block separately.
+`working_memory_mb` defaults to 256 MiB and budgets
 numerical buffers/interpolation work plus one declared Rosetta reader chunk.
 For per-pattern transforms, an insufficient budget fails before reading the
 probe. `chunk_shape` can further limit `to_polar` blocks. Metadata, caller-owned
@@ -568,6 +684,88 @@ bounded access to the saved result.
 Only independent per-pattern transforms are streamed this way. Splitting
 global tensor decompositions into independent chunks changes their mathematical
 meaning and is deliberately not provided as an automatic denoising shortcut.
+
+## Preserve the Scan Origin
+
+For scan ranges, `get_dp`, `HyperData.crop` and `RealSpace.crop` select
+pixel centers in the half-open physical interval `low <= coordinate < high`.
+This is independent of whether the scan steps are positive or negative.
+With a zero origin and a 0.1 nm step, `[0.3, 0.7)` selects indices 3 through
+6 inclusive. A lower bound of 0.301 excludes index 3. Single calibrated
+positions select the nearest pixel. Detector crops can instead resample
+fractional pixel windows.
+
+Changing `real_units` between recognized length units also converts a
+nonzero `real_origin` unless explicitly supplied. You still specify the
+new physical step. To use custom units or move the first scan position:
+
+```python
+data.set_real_scale("nm", (0.20, 0.15), real_origin=(2.0, 1.5))
+```
+
+For a `RealSpace` image, use `image.set_scale(..., origin=(2.0, 1.5))`.
+Loading overrides follow the same convention. If the old and new units
+cannot be converted, set the new origin explicitly instead of reusing a
+number labeled in the wrong units.
+
+## Change a Detector Calibration
+
+Calibrate the Cartesian detector before transforming it. For example,
+if one detector pixel corresponds to 0.025 inverse angstroms:
+
+```python
+data.set_reciprocal_scale("A^-1", 0.025)
+pattern = data.get_dp(operation="mean")
+print(pattern.units, pattern.conv_factor)
+```
+
+The setter changes the object in place, not the pixel values. A stored beam
+stays at the same pixel center and radius; its physical labels are recomputed.
+`data.clear_reciprocal_scale()` keeps the pixel geometry. The corresponding
+single-pattern methods are `pattern.set_scale(...)` and `pattern.clear_scale()`.
+Overriding both reciprocal calibration fields when reopening a Cartesian
+`.4denoise` file follows the same rule. The acquisition record remains a
+description of the source, not the current geometry.
+
+Do not relabel a polar radius or a cepstral axis with a Cartesian calibration.
+Return to Cartesian data first. For a saved unfolded tensor with a geometry
+restore record, use `unfold(undo=True)` before changing the calibration;
+otherwise undo would silently undo the new labels as well.
+
+## Processing History
+
+After a multistep operation, inspect the result rather than the original:
+
+```python
+processed = data.clip(a_min=0).normalize(method="local")
+steps = processed.history(print_info=True)
+print(steps[-1]["operation"], steps[-1]["parameters"])
+processed.save("normalized.4denoise")
+with HyperData.open("normalized.4denoise") as reopened:
+    assert reopened.history() == steps
+```
+
+Each step has input and output shapes and dtypes. The first input is
+`None`. For reordered data the load parameters include the original shape,
+the applied axis order and how it was chosen. For unlabeled native NumPy
+or HDF5 input, `"assumed storage order"` means the loader did not verify
+the microscope axes. A later flip is a separate step. A streamed transform
+records one step for the whole file with
+`streamed=True`, not one per block. Copying, saving and reopening do
+not append processing operations. Older 4Denoise files without a history
+begin with a load record describing their stored calibration. Supplying
+a different calibration when opening one adds a separate
+`override_calibration` step. Both readers use the same backend names
+in history, e.g. `numpy` for .npy and `hdf5` for .h5 and .hdf5.
+Returned dictionaries are independent copies.
+
+This is a compact summary, not a reproducible recipe. For example, it can
+tell you the shape and dtype of a mask, not which positions were selected.
+Keep the acquisition identifier, masks, reference patterns, environment
+and analysis code separately. Direct writes to `data.array[...]` bypass
+the history. A plot or a peak or strain result does not modify its input.
+New structured peak results and peak files retain a snapshot of the input
+steps under `metadata["source_history"]`. Older peak files lack that key.
 
 ## Save and Reopen
 
