@@ -1013,6 +1013,45 @@ class DiffractionSource:
             )
         return self._hyperdata_type(array, **metadata)
 
+    def iter_localization(self, r, ref_coords, methods=('CoM', 'background_com', 'gaussian_background'),
+                          *, chunk_shape=16, working_memory_mb=None, real_mask=None, workers=1,
+                          progress=False, **options):
+        """Yield (scan slices, LocalizationComparison) for a shared seed table.
+
+        Use the block layout of :meth:`iter_chunks`. Provide measured
+        (Ky, Kx) pixels as a single (n_peaks, 2) table. For independent seed
+        lists call ``block.compare_localization`` inside your own block loop.
+        A Boolean real_mask addresses the entire 4D scan. Fully masked
+        blocks still yield masked results but read no pixels. Other options
+        go to :meth:`fourdenoise.HyperData.compare_localization`; progress
+        defaults to False here. The memory budget controls detector reads,
+        not peak tables, worker processes or results kept by the caller.
+        Consume each block before requesting the next one. With workers > 1
+        the iterator reuses a process pool. Exhaust it or call its close()
+        method when breaking out of the loop early.
+        """
+        from fourdenoise_comparison import _compare_localization, _comparison_pool
+        from fourdenoise_localization import _peak_pixels
+
+        self._require_open()
+        _require_pattern_axes(self.axis_names, 'iter_localization')
+        coords = _peak_pixels(ref_coords)
+        if real_mask is not None:
+            real_mask = np.asarray(real_mask)
+            if self.ndim != 4 or real_mask.shape != self.scan_shape or real_mask.dtype.kind != 'b':
+                raise ValueError('real_mask must be a Boolean array matching a 4D scan.')
+        plan = self._hyperdata_type._localization_plan(methods, r, **options)
+        chunks = self._scan_blocks(chunk_shape, working_memory_mb, real_mask)
+        with _comparison_pool(workers, int(np.prod(self.scan_shape))) as pool:
+            for selection, block in chunks:
+                block._check_peak_axes('iter_localization')
+                mask = None if real_mask is None else real_mask[selection]
+                result = _compare_localization(
+                    block, r, coords, plan, real_mask=mask, progress=progress, workers=workers, pool=pool,
+                )
+                yield selection, result
+                del block, result
+
     def iter_chunks(self, chunk_shape=16, *, working_memory_mb=None):
         """Yield ``(scan_slices, HyperData)`` blocks with independent storage.
 
@@ -1029,14 +1068,23 @@ class DiffractionSource:
         detector frames: load and fold it first to avoid mislabeling chunks.
         Iterator reads fail clearly after source closure.
         """
+        yield from self._scan_blocks(chunk_shape, working_memory_mb)
+
+    def _scan_blocks(self, chunk_shape, working_memory_mb, real_mask=None):
+        """Share slice planning; only internal fully masked blocks can omit reads."""
         self._require_open()
         _require_pattern_axes(self.axis_names, 'iter_chunks')
         lengths = _chunk_lengths(self.shape, chunk_shape, self.dtype,
                                  self._reader_working_memory(working_memory_mb))
         for scan_slices in _source_chunk_slices(self.shape, lengths):
             self._require_open()
-            selection = scan_slices + (slice(None), slice(None))
-            array = np.array(self._dataset[selection], copy=True)
+            if real_mask is not None and not real_mask[scan_slices].any():
+                # Supply just shape and dtype for the masked measurement table.
+                shape = tuple(s.stop - s.start for s in scan_slices) + self.pattern_shape
+                array = np.broadcast_to(np.zeros((), dtype=self.dtype), shape)
+            else:
+                selection = scan_slices + (slice(None), slice(None))
+                array = np.array(self._dataset[selection], copy=True)
             block = self._make_block(array, scan_slices)
             block._history = _record(self._history, 'select_block',
                                      dict(bounds=[(s.start, s.stop) for s in scan_slices]),

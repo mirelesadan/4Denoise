@@ -1,5 +1,6 @@
 """Local measurement of supplied detector peaks, separate from peak detection."""
 
+from copy import copy
 from dataclasses import dataclass
 from math import prod
 from numbers import Integral
@@ -12,6 +13,8 @@ from scipy.spatial import cKDTree
 from tqdm import tqdm
 
 from fourdenoise_peaks import PeakScanResult, _finite_peak_scalar, _peak_table_plan
+from fourdenoise_joint import _disk_groups, _fit_group, _parameter_errors
+from fourdenoise_disk import _fit_disk_edge
 
 
 @dataclass(slots=True)
@@ -33,7 +36,12 @@ class PeakMeasurements:
     ----------
     seeds, radii_px : numpy.ndarray
         Original detector pixel coordinates and disk radii, including
-        skipped and rejected rows.
+        skipped and rejected rows. These are fitting windows, not measured
+        Bragg disk sizes.
+    disk_radius_px : numpy.ndarray or None
+        Fitted half-height radius of the circular edge in detector pixels
+        for ``method='disk_edge'``. Failed or skipped rows are NaN.
+        None for other methods.
     centers, displacement_px : numpy.ndarray
         Absolute coordinates and signed offsets from the input seeds.
         Failed centers are NaN, never the initial guess. Displacement can
@@ -53,7 +61,17 @@ class PeakMeasurements:
         screening metric, not a significance probability.
     fit_score : numpy.ndarray
         Fraction of the disk's residual sum of squares about a plane
-        explained by a fitted Gaussian or template. NaN for other methods.
+        explained by a fitted Gaussian, disk edge or template. NaN for other methods.
+        For joint fits this is a shared score for the disk union.
+    group_id, group_size, delta_bic : numpy.ndarray or None
+        In joint mode only. Group IDs are the smallest original seed index
+        within a pattern. Skipped rows use -1 and size 0. For successful
+        groups of at least two spots, ``delta_bic`` is the improvement over
+        the best tested one-fewer-component fit on the same pixels. Two
+        templates must also beat a single free-width Gaussian. It is NaN for
+        isolated spots. Aperture statistics exclude other fitted group
+        components. Center errors are marginal, not independent. They
+        account for both group residuals and local detector noise.
     support_pixels, bright_regions : numpy.ndarray
         Size of the 8-connected region containing the brightest disk pixel
         and number of separate regions, at half the positive prominence.
@@ -95,6 +113,10 @@ class PeakMeasurements:
     real_units: str | None = None
     real_conv_factor: float | tuple | None = None
     real_origin: tuple = (0., 0.)
+    group_id: np.ndarray | None = None
+    group_size: np.ndarray | None = None
+    delta_bic: np.ndarray | None = None
+    disk_radius_px: np.ndarray | None = None
 
     @property
     def scan_shape(self):
@@ -132,8 +154,9 @@ class PeakMeasurements:
 
         Pass the original data and a zero-based local ``peak`` number.
         ``index`` is a scan pair, a stack index, or None for a single
-        pattern. The two circles delimit the original signal disk and
-        the surrounding noise ring. Scaling applies only to the display.
+        pattern. The two gold circles delimit the original signal disk
+        and the surrounding noise ring. For a successful disk-edge fit,
+        the cyan circle marks the fitted rim. Scaling affects only the display.
         Returns ``(fig, ax)``. Use the same dataset and preprocessing:
         matching shapes alone cannot establish data provenance.
         """
@@ -179,13 +202,14 @@ class _Aperture:
     support: int
     regions: int
     fit_score: float = np.nan
+    disk_radius: float = np.nan
 
 
 def _ring_outer(radius):
     return radius + max(2., radius / 2)
 
 
-def _aperture(image, seed, radius, noise_sigma):
+def _aperture(image, seed, radius, noise_sigma, *, joint=None, component=None, support_stats=True):
     """Sample only detector pixels. Keep the annulus disjoint from the disk."""
     outer = _ring_outer(radius)
     y, x = seed
@@ -193,6 +217,9 @@ def _aperture(image, seed, radius, noise_sigma):
     y1 = min(image.shape[0], int(np.floor(y + outer)) + 1)
     x1 = min(image.shape[1], int(np.floor(x + outer)) + 1)
     patch = np.asarray(image[y0:y1, x0:x1], dtype=float)
+    if joint is not None:
+        coords = np.indices(patch.shape).reshape(2, -1).T + (y0, x0)
+        patch = patch - joint.neighbors(component, coords).reshape(patch.shape)
     dy, dx = np.ogrid[y0:y1, x0:x1]
     distance2 = (dy - y)**2 + (dx - x)**2
     disk = distance2 <= radius**2
@@ -224,11 +251,12 @@ def _aperture(image, seed, radius, noise_sigma):
     if positive.sum() > 0:
         centroid = positive @ positions / positive.sum()
         width = np.sqrt(positive @ ((positions - centroid)**2).sum(axis=1) / (2 * positive.sum()))
-        # Count contiguous support, not the sum of isolated bright pixels.
-        high = np.zeros_like(disk)
-        high[disk] = positive >= .5 * positive.max()
-        islands, regions = label(high, structure=np.ones((3, 3), bool))
-        support = np.count_nonzero(islands == islands[disk][positive.argmax()])
+        # Support is screened and reported at the original seed only.
+        if support_stats:
+            high = np.zeros_like(disk)
+            high[disk] = positive >= .5 * positive.max()
+            islands, regions = label(high, structure=np.ones((3, 3), bool))
+            support = np.count_nonzero(islands == islands[disk][positive.argmax()])
     window = _Aperture(pixels, positions, background, noise, len(ring), net, excess.max(),
                        width, snr, support, regions)
     if pixels.min() == pixels.max():
@@ -238,7 +266,7 @@ def _aperture(image, seed, radius, noise_sigma):
     return window, 'success'
 
 
-_METHODS = ('CoM', 'background_com', 'gaussian_background', 'template',
+_METHODS = ('CoM', 'background_com', 'gaussian_background', 'template', 'disk_edge',
             'gaussian', 'elliptical_gaussian')
 _CENTER_TOLERANCE_PX = .001
 
@@ -305,25 +333,41 @@ def _fit_spot(window, seed, radius, template):
         upper.extend([radius, radius])
         guess.extend([np.clip(window.width, .4, .8 * radius)] * 2)
 
+        last_key = last_profile = None
+
+        def profile(params):
+            nonlocal last_key, last_profile
+            key = (params[0], params[1], params[6], params[7])
+            if key != last_key:
+                delta = (locations - params[:2]) / params[6:]
+                last_profile = delta, np.exp(-.5 * (delta**2).sum(axis=1))
+                last_key = key
+            return last_profile
+
         def residual(params):
-            delta = (locations - params[:2]) / params[6:]
-            shape = np.exp(-.5 * (delta**2).sum(axis=1))
+            _, shape = profile(params)
             return params[2] * shape + plane @ params[3:6] - pixels
 
         def jacobian(params):
-            delta = (locations - params[:2]) / params[6:]
-            shape = np.exp(-.5 * (delta**2).sum(axis=1))
+            delta, shape = profile(params)
             grad = (params[2] * shape[:, None] * delta) / params[6:]
             return np.column_stack((grad, shape, plane, grad * delta))
 
         jac = jacobian
     else:
         origin = (np.array(template.shape) - 1.) / 2
+        sample_positions = locations + origin
+        last_key = last_shape = None
 
         def residual(params):
-            shape = map_coordinates(template, (locations + origin - params[:2]).T,
-                                    order=3, mode='constant', prefilter=False)
-            return params[2] * shape + plane @ params[3:6] - pixels
+            nonlocal last_key, last_shape
+            # The four linear parameter probes leave both coordinates fixed.
+            key = (params[0], params[1])
+            if last_key != key:
+                last_shape = map_coordinates(template, (sample_positions - params[:2]).T,
+                                             order=3, mode='constant', prefilter=False)
+                last_key = key
+            return params[2] * last_shape + plane @ params[3:6] - pixels
 
         jac = '2-point'
 
@@ -334,19 +378,9 @@ def _fit_spot(window, seed, radius, template):
         window.fit_score = max(0., 1. - 2. * fit.cost / null_cost)
         if np.any(fit.active_mask):
             return None, None, 'fit_boundary'
-        u, singular, vh = np.linalg.svd(fit.jac, full_matrices=False)
-        if singular[-1] <= 1e-8 * singular[0]:
+        se = _parameter_errors(fit, slice(2), window.noise / window.prominence)
+        if se is None:
             return None, None, 'singular_fit'
-        # Include plane, amplitude and widths in the Jacobian. Use the
-        # larger of the local noise prediction and a leverage-corrected
-        # residual estimate (HC3), separately on each detector axis.
-        influence = (vh[:, :2].T / singular) @ u.T
-        leverage = (u**2).sum(axis=1)
-        adjusted = fit.fun / np.maximum(1. - leverage, 1e-8)
-        se = np.maximum(
-            np.linalg.norm(influence, axis=1) * (window.noise / window.prominence),
-            np.linalg.norm(influence * adjusted, axis=1),
-        )
         return seed + fit.x[:2], se, 'success'
     except (RuntimeError, FloatingPointError, np.linalg.LinAlgError):
         return None, None, 'fit_failed'
@@ -363,6 +397,9 @@ class _Options:
     min_support: int | None
     template: np.ndarray | None
     legacy_center: object
+    overlap: str
+    max_group_size: int
+    disk_radius: float | None
 
 
 def _refine(image, seed, radius, initial, options):
@@ -372,11 +409,20 @@ def _refine(image, seed, radius, initial, options):
     limit = radius if options.max_shift is None else min(radius, options.max_shift)
     for step in range(options.iterations):
         if step:
-            window, status = _aperture(image, point, radius, options.noise_sigma)
+            window, status = _aperture(image, point, radius, options.noise_sigma,
+                                       support_stats=False)
             if status != 'success':
                 return None, None, status
         if options.method == 'background_com':
             center, se = _centroid(window)
+        elif options.method == 'disk_edge':
+            center, se, status = _fit_disk_edge(
+                window, point, radius, options.disk_radius, image.shape,
+            )
+            initial.fit_score = window.fit_score
+            initial.disk_radius = window.disk_radius
+            if status != 'success':
+                return None, None, status
         elif options.method in ('gaussian_background', 'template'):
             center, se, status = _fit_spot(window, point, radius, options.template)
             initial.fit_score = window.fit_score
@@ -420,28 +466,50 @@ def _refine(image, seed, radius, initial, options):
 _SCALARS = ('radii_px', 'background', 'noise_sigma', 'intensity', 'prominence', 'width_px', 'snr',
             'fit_score', 'support_pixels', 'bright_regions')
 _VECTORS = ('seeds', 'centers', 'displacement_px', 'center_se_px')
+_GROUP_FIELDS = ('group_id', 'group_size', 'delta_bic')
 
 
-def _measurement_arrays(shape):
+def _measurement_arrays(shape, joint=False, edge=False):
     fields = {name: np.full(shape, np.nan) for name in _SCALARS}
     fields.update({name: np.full((*shape, 2), np.nan) for name in _VECTORS})
     fields['status'] = np.full(shape, 'masked', dtype='U20')
+    if edge:
+        fields['disk_radius_px'] = np.full(shape, np.nan)
+    if joint:
+        fields['group_id'] = np.full(shape, -1, dtype=np.intp)
+        fields['group_size'] = np.zeros(shape, dtype=np.intp)
+        fields['delta_bic'] = np.full(shape, np.nan)
     return fields
 
 
-def _measure_pattern(image, coords, radii, options, fields, synthetic=None):
-    """Fill one local table without changing row identities on rejection."""
-    for j, (seed, radius) in enumerate(zip(coords, radii)):
-        if synthetic is not None and synthetic[j]:
-            fields['status'][j] = 'synthetic'
-            continue
-        if not np.isfinite(seed).all():
-            fields['status'][j] = 'invalid_seed'
-            continue
-        if np.any(seed < 0) or np.any(seed >= image.shape):
-            fields['status'][j] = 'outside'
-            continue
-        window, status = _aperture(image, seed, radius, options.noise_sigma)
+def _measure_group(image, coords, radii, options, fields, ids, windows=None):
+    """Fit a neighborhood, retaining the existing single-seed path for isolated spots."""
+    joint = None
+    if options.overlap == 'joint':
+        fields['group_id'][ids] = ids[0]
+        fields['group_size'][ids] = len(ids)
+        if len(ids) > options.max_group_size:
+            fields['status'][ids] = 'group_too_large'
+            return
+        if len(ids) > 1:
+            joint, status = _fit_group(image, coords[ids], radii[ids], options.template,
+                                       options.noise_sigma, options.max_shift)
+            if joint is None:
+                fields['status'][ids] = status
+                return
+            fields['delta_bic'][ids] = joint.delta_bic
+    for i, j in enumerate(ids):
+        seed, radius = coords[j], radii[j]
+        if windows is None:
+            window, status = _aperture(image, seed, radius, options.noise_sigma,
+                                       joint=joint, component=i)
+        else:
+            # Share only the initial pixels and statistics, never mutable
+            # fit scores or the apertures recentered by later iterations.
+            if j not in windows:
+                windows[j] = _aperture(image, seed, radius, options.noise_sigma)
+            initial, status = windows[j]
+            window = copy(initial)
         if window is not None:
             fields['background'][j] = window.background
             fields['noise_sigma'][j] = window.noise
@@ -459,7 +527,16 @@ def _measure_pattern(image, coords, radii, options, fields, synthetic=None):
         if status == 'success' and options.min_support is not None and window.support < options.min_support:
             status = 'low_support'
         if status == 'success':
-            center, se, status = _refine(image, seed, radius, window, options)
+            if joint is None:
+                center, se, status = _refine(image, seed, radius, window, options)
+            else:
+                center = joint.components[i, :2]
+                se = joint.center_error(i, window.noise)
+                window.fit_score = joint.score
+                if options.min_fit_score is not None and joint.score < options.min_fit_score:
+                    status = 'poor_fit'
+                elif se is not None and np.any(se >= radius):
+                    status = 'imprecise'
             fields['fit_score'][j] = window.fit_score
             if center is not None:
                 fields['displacement_px'][j] = center - seed
@@ -467,7 +544,26 @@ def _measure_pattern(image, coords, radii, options, fields, synthetic=None):
                 fields['center_se_px'][j] = se
             if status == 'success':
                 fields['centers'][j] = center
+                if options.method == 'disk_edge':
+                    fields['disk_radius_px'][j] = window.disk_radius
         fields['status'][j] = status
+
+
+def _measure_pattern(image, coords, radii, options, fields, synthetic=None, *, windows=None):
+    """Fill one local table without changing row identities on rejection."""
+    status = fields['status']
+    outside = np.any((coords < 0) | (coords >= image.shape), axis=1)
+    status[outside] = 'outside'
+    status[~np.isfinite(coords).all(axis=1)] = 'invalid_seed'
+    if synthetic is not None:
+        status[synthetic] = 'synthetic'
+    eligible = status == 'masked'
+    if options.overlap == 'joint':
+        groups = _disk_groups(coords, radii, eligible)
+    else:
+        groups = (np.flatnonzero(eligible),)
+    for ids in groups:
+        _measure_group(image, coords, radii, options, fields, ids, windows)
 
     # Distinct rows can converge to the same spot. Do not count it twice
     # as independent evidence or select one identity based on input order.
@@ -477,6 +573,8 @@ def _measure_pattern(image, coords, radii, options, fields, synthetic=None):
         neighbors = tree.query_ball_point(tree.data, _CENTER_TOLERANCE_PX, return_length=True)
         ambiguous = valid[neighbors > 1]
         fields['centers'][ambiguous] = np.nan
+        if options.method == 'disk_edge':
+            fields['disk_radius_px'][ambiguous] = np.nan
         fields['status'][ambiguous] = 'coincident'
 
 
@@ -489,28 +587,39 @@ def _support_threshold(value):
 def _score_threshold(value, method):
     if value is None:
         return None
-    if method not in ('gaussian_background', 'template'):
-        raise ValueError("min_fit_score requires method='gaussian_background' or 'template'.")
+    if method not in ('gaussian_background', 'template', 'disk_edge'):
+        raise ValueError("min_fit_score requires 'gaussian_background', 'template' or 'disk_edge'.")
     value = _finite_peak_scalar(value, 'min_fit_score', nonnegative=True)
     if value > 1:
         raise ValueError('min_fit_score must be between 0 and 1.')
     return value
 
 
-def _measure_centers(array, r, ref_coords, method, *, legacy_center, real_mask=None,
-                     return_details=False, iterations=1, max_shift=None, min_snr=None,
-                     noise_sigma=None, template=None, progress=False, synthetic_mask=None,
-                     min_fit_score=None, min_support=None,
-                     real_units=None, real_conv_factor=None, real_origin=(0., 0.)):
-    """Route one image or a scan through the same bounded local measurement."""
+def _measurement_options(r, method, *, legacy_center, iterations=1, max_shift=None, min_snr=None,
+                         noise_sigma=None, template=None, min_fit_score=None, min_support=None,
+                         overlap='independent', max_group_size=4, disk_radius=None):
+    """Validate one local estimator and prepare its fixed template once."""
     if not isinstance(method, str) or method not in _METHODS:
         raise ValueError(f'method must be one of {_METHODS}.')
-    if not isinstance(return_details, (bool, np.bool_)):
-        raise TypeError('return_details must be boolean.')
-    if not isinstance(progress, (bool, np.bool_)):
-        raise TypeError('progress must be boolean.')
+    edge = method == 'disk_edge'
+    if disk_radius is not None:
+        if not edge:
+            raise ValueError("disk_radius requires method='disk_edge'.")
+        disk_radius = _finite_peak_scalar(disk_radius, 'disk_radius', positive=True)
+        if disk_radius < 1.5 or np.any(np.asarray(r, dtype=float) <= disk_radius):
+            raise ValueError('disk_radius must be at least 1.5 pixels and smaller than each window r.')
     if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations < 1:
         raise ValueError('iterations must be a positive integer.')
+    if not isinstance(overlap, str) or overlap not in ('independent', 'joint'):
+        raise ValueError("overlap must be 'independent' or 'joint'.")
+    joint = overlap == 'joint'
+    if joint and method not in ('gaussian_background', 'template'):
+        raise ValueError("overlap='joint' requires method='gaussian_background' or 'template'.")
+    if joint and iterations != 1:
+        raise ValueError("Use iterations=1 with overlap='joint'; joint fits use a fixed disk union.")
+    if (isinstance(max_group_size, bool) or not isinstance(max_group_size, Integral)
+            or max_group_size < 2):
+        raise ValueError('max_group_size must be an integer of at least 2.')
     if noise_sigma is not None:
         noise_sigma = _finite_peak_scalar(noise_sigma, 'noise_sigma', positive=True)
     if max_shift is not None:
@@ -521,11 +630,17 @@ def _measure_centers(array, r, ref_coords, method, *, legacy_center, real_mask=N
         raise ValueError("Supply template exactly when method='template'.")
     if template is not None:
         template = _template_coefficients(template)
+    return _Options(method, iterations, max_shift, noise_sigma, min_snr,
+                    _score_threshold(min_fit_score, method), _support_threshold(min_support),
+                    template, legacy_center, overlap, int(max_group_size), disk_radius)
+
+
+def _measurement_tables(array, ref_coords, real_mask, synthetic_mask, progress):
+    """Return shared, indexed or ragged seeds and their measurement masks."""
+    if not isinstance(progress, (bool, np.bool_)):
+        raise TypeError('progress must be boolean.')
     if array.dtype.kind not in 'biuf':
         raise ValueError('Peak measurements require real-valued detector intensities.')
-    options = _Options(method, iterations, max_shift, noise_sigma, min_snr,
-                       _score_threshold(min_fit_score, method), _support_threshold(min_support),
-                       template, legacy_center)
     shape = array.shape[:-2]
     processed = np.ones(shape, dtype=bool)
     if isinstance(ref_coords, PeakScanResult):
@@ -540,15 +655,61 @@ def _measure_centers(array, r, ref_coords, method, *, legacy_center, real_mask=N
     tables, layout, ragged, real_mask = _peak_table_plan(shape, ref_coords, 'ref_coords', real_mask)
     if real_mask is not None:
         processed &= real_mask
+    return tables, layout, ragged, processed, synthetic_mask
 
-    if ragged:
+
+def _allocate_fields(shape, count, options, return_details):
+    """Allocate a dense stack, or object tables for variable peak counts."""
+    joint = options.overlap == 'joint'
+    edge = options.method == 'disk_edge'
+    if count is None:
         names = (*_SCALARS, *_VECTORS, 'status') if return_details else ('centers',)
+        if joint and return_details:
+            names += _GROUP_FIELDS
+        if edge and return_details:
+            names += ('disk_radius_px',)
         arrays = {name: np.empty(shape, dtype=object) for name in names}
     else:
-        count = tables.shape[-2]
-        radii = _peak_radii(r, count)
-        arrays = (_measurement_arrays((*shape, count)) if return_details
+        arrays = (_measurement_arrays((*shape, count), joint, edge) if return_details
                   else {'centers': np.full((*shape, count, 2), np.nan)})
+    return arrays
+
+
+def _measurement_result(arrays, processed, pattern_shape, options, **geometry):
+    settings = dict(iterations=int(options.iterations), max_shift=options.max_shift,
+                    noise_sigma=options.noise_sigma, min_snr=options.min_snr,
+                    min_fit_score=options.min_fit_score, min_support=options.min_support,
+                    overlap=options.overlap, max_group_size=options.max_group_size)
+    if options.method == 'disk_edge':
+        settings['disk_radius'] = options.disk_radius
+    return PeakMeasurements(**arrays, processed_mask=processed, pattern_shape=pattern_shape,
+                            settings=settings, method=options.method, **geometry)
+
+
+def _measure_centers(array, r, ref_coords, method, *, legacy_center, real_mask=None,
+                     return_details=False, iterations=1, max_shift=None, min_snr=None,
+                     noise_sigma=None, template=None, progress=False, synthetic_mask=None,
+                     min_fit_score=None, min_support=None, overlap='independent', max_group_size=4,
+                     disk_radius=None,
+                     real_units=None, real_conv_factor=None, real_origin=(0., 0.)):
+    """Route one image or a scan through the same bounded local measurement."""
+    if not isinstance(return_details, (bool, np.bool_)):
+        raise TypeError('return_details must be boolean.')
+    options = _measurement_options(
+        r, method, legacy_center=legacy_center, iterations=iterations, max_shift=max_shift,
+        min_snr=min_snr, noise_sigma=noise_sigma, template=template, min_fit_score=min_fit_score,
+        min_support=min_support, overlap=overlap, max_group_size=max_group_size, disk_radius=disk_radius,
+    )
+    tables, layout, ragged, processed, synthetic_mask = _measurement_tables(
+        array, ref_coords, real_mask, synthetic_mask, progress,
+    )
+    shape = processed.shape
+    edge = method == 'disk_edge'
+    joint = overlap == 'joint'
+    count = None if ragged else tables.shape[-2]
+    if not ragged:
+        radii = _peak_radii(r, count)
+    arrays = _allocate_fields(shape, count, options, return_details)
 
     for index in tqdm(np.ndindex(shape), total=prod(shape), disable=not progress,
                       desc='Measuring peaks'):
@@ -556,7 +717,7 @@ def _measure_centers(array, r, ref_coords, method, *, legacy_center, real_mask=N
         if ragged:
             radii = _peak_radii(r, len(coords))
         if ragged or not return_details:
-            local = _measurement_arrays((len(coords),))
+            local = _measurement_arrays((len(coords),), joint, edge)
         else:
             local = {key: values[index] for key, values in arrays.items()}
         if return_details:
@@ -572,13 +733,9 @@ def _measure_centers(array, r, ref_coords, method, *, legacy_center, real_mask=N
                 arrays[key][index] = local[key]
     if not return_details:
         return arrays['centers'].tolist() if ragged else arrays['centers']
-    settings = dict(iterations=int(iterations), max_shift=max_shift, noise_sigma=noise_sigma,
-                    min_snr=min_snr, min_fit_score=options.min_fit_score,
-                    min_support=options.min_support)
-    return PeakMeasurements(**arrays, processed_mask=processed, pattern_shape=array.shape[-2:],
-                            settings=settings,
-                            method=method, real_units=real_units, real_conv_factor=real_conv_factor,
-                            real_origin=real_origin)
+    return _measurement_result(arrays, processed, array.shape[-2:], options,
+                               real_units=real_units, real_conv_factor=real_conv_factor,
+                               real_origin=real_origin)
 
 
 
@@ -673,8 +830,8 @@ def _strain_measurements(centers, scan_shape, pattern_shape, peak_units, min_snr
         if intensity_array is not None:
             raise ValueError('Use either weighting or intensity_array, not both.')
         if (weighting == 'inverse_variance'
-                and centers.method not in ('background_com', 'gaussian_background', 'template')):
+                and centers.method not in ('background_com', 'gaussian_background', 'template', 'disk_edge')):
             raise ValueError("inverse_variance requires center errors. Use method='gaussian_background', "
-                             "'template' or 'background_com' in get_centers.")
+                             "'template', 'disk_edge' or 'background_com' in get_centers.")
     return _MeasurementSelection(centers, min_snr, _score_threshold(min_fit_score, centers.method),
                                  _support_threshold(min_support), weighting)

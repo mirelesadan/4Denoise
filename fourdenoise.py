@@ -181,12 +181,19 @@ from fourdenoise_strain import (
     _PeakSelection, _StrainFitEngine, _match_peak_candidates, _mean_peak_coordinate,
     _directional_support, _jackknife_fit, _strain_components, _validate_matching_parameters,
 )
+from fourdenoise_reference import (
+    ReferenceSensitivity, StrainReference, _build_reference, _reference_sensitivity,
+)
+from fourdenoise_uncertainty import _StrainSimulation, _confidence_interval, _simulation_options
 from fourdenoise_streaming import _stream_transform
 from fourdenoise_intensity import (
     _clip_mask, _fill_dtype, _rescale_intensity, _validate_intensity,
 )
 from fourdenoise_sources import DiffractionSource, _open_diffraction_source
 from fourdenoise_history import _encode_history, _history_calibration, _history_copy, _initial_history, _record
+from fourdenoise_comparison import (
+    LocalizationComparison, _compare_localization, _comparison_plan, _comparison_pool,
+)
 from fourdenoise_localization import (
     PeakMeasurements, _measure_centers, _peak_pixels, _peak_radii, _strain_measurements,
 )
@@ -2790,15 +2797,19 @@ def _spot_center_from_array(array, ky, kx, r, method='CoM', plotSpot=False):
 
 def _refine_centers(array, r, ref_coords, method, *, real_mask=None, progress=False, show=False,
                     return_details=False, min_snr=None, max_shift=None, noise_sigma=None,
-                    iterations=1, template=None, min_fit_score=None, min_support=None, **geometry):
+                    iterations=1, template=None, min_fit_score=None, min_support=None,
+                    overlap='independent', max_group_size=4, disk_radius=None, **geometry):
     """Keep the original coordinates-only path free of diagnostic allocations."""
     if not isinstance(return_details, (bool, np.bool_)):
         raise TypeError('return_details must be boolean.')
     if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations < 1:
         raise ValueError('iterations must be a positive integer.')
     original = (isinstance(method, str) and method in ('CoM', 'gaussian', 'elliptical_gaussian')
+                and isinstance(overlap, str) and overlap == 'independent'
+                and isinstance(max_group_size, Integral) and max_group_size == 4
                 and not isinstance(ref_coords, (PeakScanResult, PeakDetectionResult))
-                and not return_details and iterations == 1 and template is None and min_fit_score is None
+                and not return_details and iterations == 1 and template is None and disk_radius is None
+                and min_fit_score is None
                 and min_snr is None and max_shift is None and noise_sigma is None and min_support is None)
     if original:
         if array.ndim == 2:
@@ -2818,7 +2829,8 @@ def _refine_centers(array, r, ref_coords, method, *, real_mask=None, progress=Fa
         array, r, ref_coords, method, legacy_center=_spot_center_from_array,
         return_details=return_details, iterations=iterations, template=template, min_snr=min_snr,
         max_shift=max_shift, noise_sigma=noise_sigma, real_mask=real_mask, progress=progress,
-        synthetic_mask=synthetic, min_fit_score=min_fit_score, min_support=min_support, **geometry,
+        synthetic_mask=synthetic, min_fit_score=min_fit_score, min_support=min_support,
+        overlap=overlap, max_group_size=max_group_size, disk_radius=disk_radius, **geometry,
     )
     if show:
         coords = result.centers if return_details else result
@@ -2920,8 +2932,22 @@ class StrainResult:
     sensitivity to individual peak pairs (rotation in radians). A failed
     deletion leaves NaN; inspect ``uncertainty_status``. ``max_strain_change``
     is the largest absolute change in exx, eyy or exy on deleting one pair.
-    No estimates include detector calibration, reference choice, alternative
-    assignments, or correlations between spots.
+    With ``uncertainty='monte_carlo'``, the same SE fields give the sample
+    standard deviations from conditional coordinate refits. The resolved
+    ``reference_noise``, ``n_samples`` and reproducible seed ``random_state``
+    describe the simulation. Optional ``bootstrap_groups`` retains the
+    reference scan's group labels. Optional ``samples`` has leading draw axis and
+    final columns (exx, eyy, exy, erot), with rotations unwrapped about the
+    fitted angle. A structured ``reference`` is retained when supplied.
+    No estimates include calibration error, a systematically strained
+    reference, or uncertainty about assignments.
+
+    With ``outlier_method='predictive'``, ``max_prediction_error`` is the
+    largest leave-one-out position error among retained pairs in peak units.
+    ``max_prediction_score`` is the corresponding maximum after adjusting
+    each error for reference geometry. The latter is used for rejection.
+    Missing predictions give NaN, never a perfect score. Inspect
+    ``prediction_status`` for stopping reasons, including unresolved errors.
     """
 
     exx: np.ndarray
@@ -2958,6 +2984,16 @@ class StrainResult:
     erot_se: np.ndarray | None = None
     max_strain_change: np.ndarray | None = None
     uncertainty_status: np.ndarray | None = None
+    max_prediction_error: np.ndarray | None = None
+    max_prediction_score: np.ndarray | None = None
+    prediction_status: np.ndarray | None = None
+    reference: StrainReference | None = None
+    uncertainty: str | None = None
+    reference_noise: str | None = None
+    n_samples: int | None = None
+    random_state: int | None = None
+    samples: np.ndarray | None = None
+    bootstrap_groups: np.ndarray | None = None
 
     @property
     def valid_mask(self):
@@ -2972,16 +3008,21 @@ class StrainResult:
 
     def quality_mask(self, *, min_matches=None, max_relative_rmse=None, min_matched_fraction=None,
                      min_angular_coverage=None, min_directional_balance=None, max_condition_number=None,
-                     max_strain_change=None, max_strain_se=None, max_rotation_se=None):
+                     max_strain_change=None, max_strain_se=None, max_rotation_se=None,
+                     max_prediction_error=None, max_prediction_score=None):
         """Select finite fits using explicit, inclusive thresholds, without changing maps.
 
         By default this is ``valid_mask``. All supplied criteria must hold
         and their measurements must be finite. Fraction, coverage and balance
         use [0, 1]; RMSE is relative to RMS reference radius. The three
-        uncertainty criteria require ``uncertainty='jackknife'``. Strain
+        uncertainty criteria require SE maps; max_strain_change specifically
+        requires ``uncertainty='jackknife'``. Strain
         limits are fractions (0.01 is 1%); rotation limits are radians.
         ``max_strain_se`` applies to the largest of the three strain standard
         errors. A small residual alone does not rule out poor peak geometry.
+        ``max_prediction_error`` and ``max_prediction_score`` require
+        ``outlier_method='predictive'``, using raw and leverage-adjusted
+        errors respectively, both in peak units, not fractional strain.
         """
         keep = self.valid_mask
         if min_matches is not None:
@@ -2998,6 +3039,8 @@ class StrainResult:
             ('max_strain_change', max_strain_change, ('max_strain_change',)),
             ('max_strain_se', max_strain_se, ('exx_se', 'eyy_se', 'exy_se')),
             ('max_rotation_se', max_rotation_se, ('erot_se',)),
+            ('max_prediction_error', max_prediction_error, ('max_prediction_error',)),
+            ('max_prediction_score', max_prediction_score, ('max_prediction_score',)),
         )
         for name, bound, fields in criteria:
             if bound is None:
@@ -3010,8 +3053,11 @@ class StrainResult:
             for field in fields:
                 values = getattr(self, field)
                 if values is None:
-                    hint = (" Request uncertainty='jackknife' in get_strains."
-                            if field.endswith('_se') or field == 'max_strain_change' else '')
+                    hint = " Request uncertainty='jackknife' in get_strains." if field == 'max_strain_change' else ''
+                    if field.endswith('_se'):
+                        hint = " Request uncertainty='jackknife' or 'monte_carlo' in get_strains."
+                    if field in ('max_prediction_error', 'max_prediction_score'):
+                        hint = " Request outlier_method='predictive' in get_strains."
                     raise ValueError(f'{field} was not computed.{hint}')
                 keep &= np.isfinite(values) & (values >= bound if lower else values <= bound)
         return keep
@@ -3023,6 +3069,7 @@ class StrainResult:
         ``relative_fit_rmse``, a peak-count map, or ``valid_mask``.
         This changes neither the scan layout nor the strain tensor basis.
         """
+        label = 'Jackknife' if self.uncertainty != 'monte_carlo' else 'Monte Carlo'
         quantities = {
             'exx': ('Strain exx', None),
             'eyy': ('Strain eyy', None),
@@ -3040,11 +3087,13 @@ class StrainResult:
             'matched_fraction': ('Retained reference fraction', None),
             'angular_coverage': ('Angular coverage', None),
             'directional_balance': ('Directional balance', None),
-            'exx_se': ('Jackknife SE: exx', None),
-            'eyy_se': ('Jackknife SE: eyy', None),
-            'exy_se': ('Jackknife SE: exy', None),
-            'erot_se': ('Jackknife SE: rotation', 'rad'),
+            'exx_se': (f'{label} SE: exx', None),
+            'eyy_se': (f'{label} SE: eyy', None),
+            'exy_se': (f'{label} SE: exy', None),
+            'erot_se': (f'{label} SE: rotation', 'rad'),
             'max_strain_change': ('Largest single-pair strain change', None),
+            'max_prediction_error': ('Largest held-out peak error', self.peak_units),
+            'max_prediction_score': ('Largest adjusted peak error', self.peak_units),
         }
         if component not in quantities:
             raise ValueError(
@@ -3068,6 +3117,34 @@ class StrainResult:
             value_units=value_units,
         )
 
+    def confidence_interval(self, component='exx', confidence_level=.95):
+        """Return pointwise normal-approximation (lower, upper) arrays.
+
+        Intervals use the fitted component plus/minus a normal quantile
+        times its conditional standard error; failed estimates give NaN.
+        Rotation bounds use the local, unwrapped branch in radians. These
+        are not simultaneous confidence bands, an assignment test or a
+        guarantee of absolute strain accuracy.
+        """
+        return _confidence_interval(self, component, confidence_level)
+
+    def show(self, component='exx', *, uncertainty=False, confidence_level=.95,
+             cmap='RdBu', vmin=None, vmax=None, axis_units='auto', mask=None,
+             figsize=None, show=True):
+        """Plot one fitted component or show it beside SE and interval sign.
+
+        Components are exx, eyy, exy (fractions) or erot (radians). Limits
+        apply to the component only, symmetric by default. With uncertainty
+        enabled, the third panel distinguishes intervals strictly above or
+        below zero from those containing zero. Missing or zero SE is not
+        evidence of nonzero strain. The mask is display-only. For other
+        styling options on 2D scans, use as_real_space(component).show().
+        Returns (figure, axis) or (figure, axes) for the three-panel view.
+        """
+        from fourdenoise_diagnostics import _plot_strain_component
+        return _plot_strain_component(self, component, uncertainty, confidence_level,
+                                      cmap, vmin, vmax, axis_units, mask, figsize, show)
+
     def plot_diagnostics(self, *, axis_units='auto', figsize=(13, 7), show=True):
         """Plot fit quality, retained/rejected counts, conditioning and status.
 
@@ -3083,7 +3160,7 @@ class StrainResult:
     def plot_reliability(self, *, axis_units='auto', figsize=(13, 7.5), show=True):
         """Show pair coverage, directional support, errors and peak sensitivity.
 
-        Without jackknife estimates, show pair counts and conditioning in
+        Without uncertainty estimates, show pair counts and conditioning in
         the last two panels instead. The original arrays are not filtered.
         Returns (fig, axes) for a scan or a pattern stack.
         """
@@ -3092,7 +3169,7 @@ class StrainResult:
         return _plot_strain_reliability(self, axis_units=axis_units, figsize=figsize, show=show)
 
     def plot_matches(self, index, *, show_unmatched=True, show_residuals=True,
-                     show_influence=False, figsize=(8, 6), ax=None, show=True):
+                     show_influence=False, show_prediction=False, figsize=(8, 6), ax=None, show=True):
         """Overlay a selected fit, returning ``(fig, ax)`` with equal aspect.
 
         Requires ``get_strains(..., return_transform=True)``. Pass ``(Ry, Rx)``
@@ -3109,10 +3186,15 @@ class StrainResult:
         The legend gives zero-based measured and reference indices, and
         the signed change (refit minus full fit) in dimensionless strain.
         This identifies a sensitive pair, not necessarily an incorrect one.
+
+        With ``outlier_method='predictive'``, ``show_prediction=True``
+        marks the largest initial adjusted error, including peaks later
+        rejected. This marks a different quantity from jackknife influence.
         """
         return _plot_strain_matches(
             self, index, show_unmatched=show_unmatched, show_residuals=show_residuals,
-            show_influence=show_influence, figsize=figsize, ax=ax, show=show,
+            show_influence=show_influence, show_prediction=show_prediction,
+            figsize=figsize, ax=ax, show=show,
         )
 
     def _tuple_values(self):
@@ -7651,11 +7733,11 @@ class HyperData:
             else:
                 entries[index] = detected
         return result if return_scan else entries.tolist()
-        
-        
+
     def get_centers(self, r, ref_coords, method='CoM', real_mask=None, *, progress=True,
                     return_details=False, iterations=1, max_shift=None, min_snr=None,
-                    noise_sigma=None, template=None, min_fit_score=None, min_support=None):
+                    noise_sigma=None, template=None, min_fit_score=None, min_support=None,
+                    overlap='independent', max_group_size=4, disk_radius=None):
         """Refine a shared or per-pattern set of Bragg peak coordinates.
 
         Parameters
@@ -7675,7 +7757,13 @@ class HyperData:
             excess over an annular median. ``'gaussian_background'`` fits
             a positive axis-aligned Gaussian, two widths and a local plane
             on real disk pixels. ``'template'`` fits the continuous shift,
-            amplitude and background plane of a supplied patch. The original ``'gaussian'``
+            amplitude and background plane of a supplied patch.
+            ``'disk_edge'`` fits the circular edge of an isolated Bragg disk
+            with a local background plane and smoothly varying interior.
+            Use this when the brightest part of a disk is off center.
+            A strongly noncircular rim can return ``'noncircular_edge'``.
+            Do not use this fit on overlapping or partly obscured disks.
+            The original ``'gaussian'``
             and ``'elliptical_gaussian'`` masked fits remain available.
         real_mask : ndarray of bool, optional
             Only for 4D scans. False entries skip refinement and yield zeros
@@ -7701,7 +7789,7 @@ class HyperData:
             use sample SD in the ring. A constant ring means unknown noise.
         min_fit_score : float, optional
             Minimum fraction (0 to 1) of variation beyond a background plane
-            explained by ``'gaussian_background'`` or ``'template'``.
+            explained by ``'gaussian_background'``, ``'template'`` or ``'disk_edge'``.
         min_support : int, optional
             Minimum number of 8-connected pixels at half prominence around
             the brightest pixel. Use 2 to reject isolated detector spikes
@@ -7709,6 +7797,32 @@ class HyperData:
         template : array-like, optional
             Required only for ``method='template'``. A finite odd-by-odd
             patch whose midpoint is the feature origin. Use a clean border.
+        disk_radius : float, optional
+            For ``method='disk_edge'`` only, approximate disk radius in
+            detector pixels, at least 1.5 and smaller than every ``r``.
+            This is a shared starting estimate, not a fixed radius. The
+            fit allows up to 25 percent variation within the window.
+            If omitted, initialize at 0.7 times each fitting radius.
+            Include a few pixels of margin beyond the rim. Inspect
+            ``result.disk_radius_px`` and ``result.plot_spot(...)`` with
+            ``return_details=True``. Use a peak model for unresolved spots.
+        overlap : {'independent', 'joint'}, optional
+            Default: fit each seed independently. With ``'joint'`` and
+            ``method='gaussian_background'`` or ``'template'``, fit connected
+            groups of overlapping seed disks simultaneously. Uses one fixed
+            union of measured pixels (``iterations=1``), one background
+            plane, and separate amplitudes, centers and (for Gaussians)
+            widths. Isolated seeds keep the ordinary single-spot fit.
+            Supply one seed per expected reflection. No new seeds are
+            generated. Fitted neighbors are subtracted for local photometry.
+            A group can be rejected if its members cannot be distinguished.
+            A strong residual suggesting the wrong template width gives
+            ``'template_mismatch'``, not an automatic template rescaling.
+        max_group_size : int, default 4
+            Limit the number of components per joint fit. Larger connected
+            groups receive ``'group_too_large'`` rather than being split
+            into overlapping subproblems. Reduce radii or raise the limit
+            only after inspecting the affected windows.
 
         Returns
         -------
@@ -7730,10 +7844,72 @@ class HyperData:
             self.array, r, ref_coords, method, real_mask=real_mask, progress=progress,
             return_details=return_details, iterations=iterations, max_shift=max_shift,
             min_snr=min_snr, noise_sigma=noise_sigma, template=template, min_fit_score=min_fit_score,
-            min_support=min_support,
+            min_support=min_support, overlap=overlap, max_group_size=max_group_size,
+            disk_radius=disk_radius,
             real_units=self.real_units, real_conv_factor=self.real_conv_factor,
             real_origin=self.real_origin,
         )
+
+    def compare_localization(self, r, ref_coords, methods=('CoM', 'background_com', 'gaussian_background'),
+                             *, real_mask=None, iterations=1, template=None, disk_radius=None,
+                             max_shift=None, min_snr=None, min_support=None, noise_sigma=None,
+                             workers=1, progress=True):
+        """Compare independent Bragg spot fits using the same seeds and detector pixels.
+
+        Parameters
+        ----------
+        r, ref_coords
+            As in :meth:`get_centers`: window radius in pixels and absolute
+            (Ky, Kx) seeds. A shared table, dense indexed scan, ragged tables
+            or pixel-space peak results are accepted. A row must describe
+            the same candidate across methods, not necessarily across scans.
+        methods : sequence of str
+            Two or more distinct :meth:`get_centers` methods, in display
+            order. Include 'disk_edge' for well-sampled, isolated circular
+            disks. Include 'template' only with an explicit centered patch.
+        real_mask, iterations, max_shift, min_snr, min_support, noise_sigma
+            Common refinement settings; see :meth:`get_centers`. No implicit
+            per-method filtering or extra recentering. Only independent fits
+            are compared, not joint fits to unresolved neighbors.
+        template, disk_radius
+            A finite odd-sized reference patch, required only for 'template',
+            and optional radius guess in pixels only for 'disk_edge'.
+        workers : int, default 1
+            Positive number of processes. Use more than one for expensive
+            fits, not small inputs. Workers receive bounded batches, not a
+            copy of the full scan. In scripts use a main guard for spawning.
+        progress : bool, default True
+            Display one progress bar over scan positions.
+
+        Returns
+        -------
+        LocalizationComparison
+            Contains one :class:`PeakMeasurements` per method. Index the result
+            by name or call ``summary()``, ``show()`` or ``plot_spot()``. Distances
+            are agreement, not error against a known center. Diagnostic
+            arrays scale with peaks times methods; use a representative
+            subset or :meth:`DiffractionSource.iter_localization` for large scans.
+        """
+        self._check_peak_axes('compare_localization')
+        synthetic = None
+        if isinstance(ref_coords, PeakDetectionResult):
+            synthetic = np.broadcast_to(ref_coords.synthetic_mask,
+                                        (*self.shape[:-2], len(ref_coords.coords)))
+            ref_coords = ref_coords.coords
+        plan = self._localization_plan(
+            methods, r, iterations=iterations, template=template, disk_radius=disk_radius,
+            max_shift=max_shift, min_snr=min_snr, min_support=min_support, noise_sigma=noise_sigma,
+        )
+        with _comparison_pool(workers, int(np.prod(self.shape[:-2]))) as pool:
+            return _compare_localization(
+                self, r, ref_coords, plan, synthetic_mask=synthetic, real_mask=real_mask,
+                progress=progress, workers=workers, pool=pool,
+            )
+
+    @staticmethod
+    def _localization_plan(methods, r, **options):
+        """Bind the original spot fitter for both eager and streaming comparisons."""
+        return _comparison_plan(methods, r, _spot_center_from_array, **options)
 
     def _check_peak_axes(self, operation):
         """Keep scan images and polar strips out of circular peak windows."""
@@ -7869,6 +8045,77 @@ class HyperData:
             return np.stack(vectors).reshape(scan_shape + vectors[0].shape)
         return backgrounds.tolist()
 
+    def get_strain_reference(self, centers, mask=None, *, method='mean', min_observations=1,
+                             peak_units='pixels', min_snr=None, min_fit_score=None,
+                             min_support=None, center_se=None, weights=None):
+        """Estimate a shared strain reference from indexed diffraction peaks.
+
+        Parameters
+        ----------
+        centers : array-like or PeakMeasurements
+            Dense ``(*scan_shape, peaks, 2)`` coordinates in (Ky, Kx) order.
+            Each row must denote the same reflection across patterns. Use
+            NaN for missing rows. Do not average independently detected lists.
+        mask : array-like of bool, optional
+            Reference positions (Ry, Rx) or (N,). Defaults to all processed
+            positions. Independent of the real_mask used for strain reporting.
+        method : {'mean', 'median', 'robust_mean', 'weighted_mean'}
+            Arithmetic mean, componentwise median, iteratively reweighted
+            radial Huber mean or precision-weighted mean. The robust method
+            starts at the coordinate median and fixes its clipping distance at
+            1.5 times the median radial residual (with a roundoff floor).
+        min_observations : int
+            Minimum usable patterns per reflection. Unsupported rows remain
+            in place as NaN. A single pattern cannot estimate spatial spread.
+        peak_units : {'pixels', 'calibrated'}
+            Coordinates, spread and standard errors use these units.
+            PeakMeasurements always use pixels.
+        min_snr, min_fit_score, min_support : optional
+            Apply the same per-observation cuts as get_strains. These options
+            require PeakMeasurements. Failed fits cannot be reinstated.
+        center_se : scalar or array-like, optional
+            Coordinate localization standard errors: one scalar, (Ky, Kx)
+            pair, (peaks, 2) table, or same shape as centers. Defaults to
+            measured center_se_px when available. NaN means unknown. Only
+            the selected positions are stored. For Monte Carlo using plain
+            arrays, provide center_se to get_strains for the full scan.
+        weights : array-like, optional
+            For weighted_mean only: nonnegative ``(*scan_shape, peaks)`` weights.
+            Zero or NaN excludes an observation. Otherwise use inverse mean
+            coordinate variance from positive localization errors.
+
+        Returns
+        -------
+        StrainReference
+            Snapshot with the reference coordinates, contributing positions,
+            counts, spread and estimated sampling errors. Pass directly as
+            ref_centers to get_strains. A consistent reference is not proof
+            of an undeformed crystal.
+        """
+        return _build_reference(
+            self, centers, mask, method=method, min_observations=min_observations,
+            peak_units=peak_units, min_snr=min_snr, min_fit_score=min_fit_score,
+            min_support=min_support, center_se=center_se, weights=weights,
+        )
+
+    def reference_sensitivity(self, centers, reference_masks, *, method='mean',
+                              reference_options=None, **fit_options):
+        """Refit the same scan relative to several regions, first as baseline.
+
+        Supply dense indexed centers and two or more Boolean reference_masks.
+        Each fit receives the same get_strains keywords, including any
+        real_mask. Measurement thresholds, peak_units and center_se also
+        apply during reference estimation unless overridden in the optional
+        reference_options dictionary. Use method for the reference estimator.
+
+        Returns a ReferenceSensitivity object. Its compare method separates
+        a common offset from spatial changes and counts sign reversals
+        only on positions fitted in every run. Fits may choose different
+        assignments; use match_peaks='ordered' for known correspondence.
+        """
+        return _reference_sensitivity(self, centers, reference_masks, method,
+                                      reference_options, fit_options)
+
     def get_strains(self, centers=None, ref_centers=None, ang=0, g_vector=None,
                     r_CoM=None, r_inner=None, r_outer=None, intensity_array=None,
                     intensity_percentile=None, intensity_clip='both',
@@ -7885,7 +8132,11 @@ class HyperData:
                     match_radius=None, initial_rotation=None, initial_transform=None,
                     initial_translation=None, ambiguity_ratio=None,
                     matching_iterations=5, progress=True, uncertainty=None,
-                    min_snr=None, min_fit_score=None, min_support=None, weighting=None):
+                    min_snr=None, min_fit_score=None, min_support=None, weighting=None,
+                    prediction_tolerance=None, weight_cap=None,
+                    n_samples=None, random_state=None, center_se=None,
+                    reference_se=None, reference_noise='auto', return_samples=False,
+                    bootstrap_groups=None):
         """
         Calculate strain and rotation maps from Bragg peak centers.
 
@@ -7934,7 +8185,9 @@ class HyperData:
             Pass :class:`PeakMeasurements` directly to honor failed rows
             and skipped positions before matching. This requires the original
             scan and detector shapes and ``peak_units='pixels'``.
-        ref_centers : ndarray or nested list, optional
+        ref_centers : StrainReference, ndarray or nested list, optional
+            Pass a result from get_strain_reference to use its coordinates
+            and retain the reference in the returned StrainResult. Otherwise:
             Global ``(n_ref_peaks, 2)`` coordinates or local references
             matching the scan layout of ``centers``. If omitted, only dense
             centers with corresponding peak rows can be averaged. The
@@ -7980,20 +8233,26 @@ class HyperData:
             With ``PeakMeasurements`` only. Exclude rows below this contrast
             SNR or with unknown noise. This cannot reinstate a failed peak.
         min_fit_score : float, optional
-            Exclude Gaussian-background or template fits below this explained
-            fraction (0 to 1). Requires ``PeakMeasurements``.
+            Exclude Gaussian-background, disk-edge or template fits below
+            this explained fraction (0 to 1). Requires ``PeakMeasurements``.
         min_support : int, optional
             Minimum connected pixels at half prominence. Requires ``PeakMeasurements``.
         weighting : {None, 'intensity', 'inverse_variance'}, optional
             With ``PeakMeasurements`` only. Default equal weights unless
             ``intensity_array`` is supplied. Use positive net intensity, or
             ``2 / (se_Ky**2 + se_Kx**2)`` with 'background_com',
-            'gaussian_background' or 'template'. Excludes unavailable weights
+            'gaussian_background', 'disk_edge' or 'template'. Excludes unavailable weights
             instead of falling back to equal weights. These weights are for
             the measured centers only, assuming a fixed reference and one
             scalar precision per peak. They are not a correction for bias
             or a substitute for ``uncertainty='jackknife'``. Do not combine
             with ``intensity_array``.
+        weight_cap : float, optional
+            Limit any positive fit weight to this multiple (at least 1)
+            of the median among retained pairs. Applies to ``weighting``
+            or ``intensity_array``, after matching and rejection. The
+            jackknife keeps these weights fixed. Without a cap the original
+            weights are used. Capping is not an outlier test.
         intensity_array : ndarray or nested list, optional
             Optional peak weights. If supplied, weights are matched to measured
             peaks and used in the least-squares fit. Each local weight vector
@@ -8029,6 +8288,12 @@ class HyperData:
             stable pairs, a cycle, or failure. Retains the solution with the
             largest sum of positive ``1 - (residual / match_radius)**2``
             over retained pairs, then the most inliers and lowest RMSE.
+            With predictive rejection, use adjusted held-out errors instead
+            of residuals when all are estimable. Search again for each
+            retained peak using its held-out position if within one gate
+            radius of the fitted prediction. Use the fitted transform for
+            all other rows. This prevents a bright candidate from steering
+            its own search. Diagnostic-only prediction does not move gates.
             This local refinement does not resolve unknown crystal symmetries.
         match_radius : float or None
             Maximum distance from predicted to measured peaks in the supplied
@@ -8060,8 +8325,8 @@ class HyperData:
             residuals, and iteration histories for ``result.plot_matches``.
             These snapshots use additional memory. The diagnostics dictionary
             remains the fifth item when unpacking or indexing the result.
-        uncertainty : None or 'jackknife', optional
-            Leave one contributing pair out at a time and refit the remaining
+        uncertainty : {None, 'jackknife', 'monte_carlo'}, optional
+            The jackknife leaves one contributing pair out and refits the remaining
             pairs with the same weights, translation policy and reporting
             frame. The selected matches and outlier decisions stay fixed.
             Requires at least three contributing pairs (four for translation)
@@ -8071,6 +8336,52 @@ class HyperData:
             ``return_transform=True``, ``matching_information`` also stores
             ``leave_one_out_changes`` in inlier row order with columns
             (exx, eyy, exy, erot), as omitted fit minus full fit.
+            Monte Carlo instead repeats the transform after perturbing
+            measured coordinates and optionally the reference. Matches,
+            weights, rejection, chosen origin and reporting frame stay fixed.
+            Both return conditional standard errors in the four ``*_se`` fields.
+            Invalid draws invalidate the local SE, not the nominal fit.
+        n_samples, random_state : int, optional
+            Monte Carlo only: at least two draws (default 500) and a
+            nonnegative seed. None generates a seed stored on the result.
+        center_se : scalar or array-like, optional
+            Independent Gaussian coordinate standard errors in peak units.
+            Scalar, (Ky, Kx) pair, (peaks, 2) or dense centers shape. The
+            default uses PeakMeasurements.center_se_px. For ragged data
+            supply one scalar, one pair or PeakMeasurements. Unknown errors
+            yield missing estimates. A zero explicitly fixes a coordinate.
+            Joint-fit errors are marginal: covariance is not inferred.
+        reference_noise : {'auto', 'shared', 'fixed', 'independent', 'bootstrap'}
+            For Monte Carlo, auto uses shared noise for a StrainReference
+            built from the same indexed centers (also for inferred means),
+            fixed for plain coordinate tables and independent if reference_se
+            is given. Shared means each contributing measurement is perturbed
+            once per draw, with its error reused in its reference and its fit.
+            Fixed perturbs measured coordinates only. Independent uses a
+            single noisy global table per draw, assuming independent rows.
+            Bootstrap instead resamples whole contributing scan positions
+            with replacement, holding measurements fixed. It estimates only
+            sensitivity to reference sampling, not combined measurement error.
+            Invalid or missing replicates are not dropped.
+        bootstrap_groups : integer array, optional
+            Only for ``reference_noise='bootstrap'``. Give each position in
+            the reference scan an acquisition group label, e.g. a scan line
+            when errors are correlated within but independent between lines.
+            All integer labels are valid, including zero. Unused positions
+            are ignored. Draw whole groups with replacement, retaining all
+            observations and their weights within each selected group.
+            Each fitted reflection needs two or more contributing groups.
+            Many independent groups are needed for meaningful intervals.
+            Omit for ordinary position resampling. This affects only the
+            simulation, not the reference object's marginal center errors.
+        reference_se : scalar or array-like, optional
+            Independent reference coordinate errors, same conventions as
+            center_se for one global table. In independent mode this defaults
+            to StrainReference.center_se. Do not assume independence for a
+            reference derived from the measured positions.
+        return_samples : bool, default False
+            Retain all Monte Carlo realizations for paired contrasts. Costs
+            32 bytes per position per draw, in addition to the result maps.
         center : (Ky, Kx), 'midpoint', 'centroid' or None, optional
             Peak-coordinate origin. None uses current beam metadata and then
             the detector midpoint (zero in calibrated units). A cepstral
@@ -8122,12 +8433,41 @@ class HyperData:
             ``'radial_angular'`` mode resolves residuals into radial and
             tangential components relative to ``center`` and normalizes by
             peak radius.
-        outlier_method : {'auto_mixture', 'robust_zscore'}, optional
+        outlier_method : {'auto_mixture', 'robust_zscore', 'predictive'}, optional
             Peak-rejection strategy. ``'auto_mixture'`` fits the strain
             transform first, models the post-fit residual distances as either
             one population or two populations using BIC, and rejects the
             high-residual population only when the two-population model is
             preferred. ``'robust_zscore'`` uses ``outlier_threshold``.
+            ``'predictive'`` predicts each position from all other matched
+            pairs with equal weight, including any fitted translation.
+            By default this only records distances. For rejection, also
+            specify ``reject_peak_outliers=True`` and ``prediction_tolerance``.
+            The final strain fit uses the requested weights. With predictive
+            screening or a weight cap, nonpositive and nonfinite supplied
+            weights are excluded before matching, not treated as evidence.
+        prediction_tolerance : float, optional
+            Positive maximum adjusted prediction error, in ``peak_units``,
+            required only for predictive rejection. Choose from known-good
+            patterns, not from a universal cutoff. The score is Euclidean
+            prediction error times ``sqrt(1 - leverage)``, correcting for
+            extrapolation under equal independent noise. It is not a
+            probability or a noise-normalized z-score. On each pass remove the
+            unique worst pair above tolerance and recompute. Respect the
+            configured minimum and retain at least 3 pairs (4 with fitted
+            translation). Stop on a tie or an unsolvable deletion. A valid
+            fit may still exceed the tolerance: use ``quality_mask`` with
+            ``max_prediction_score`` to exclude unresolved fits.
+
+            With ``return_transform=True``, each successful pattern's
+            ``matching_information`` contains a ``prediction`` dictionary:
+            ``initial_errors`` and ``initial_predictions`` use all assigned
+            pairs, ``errors`` and ``predictions`` use the retained set
+            (or the decision pass for rejected pairs). ``initial_scores``
+            and ``scores`` are the adjusted distances. These follow
+            ``matched_measured_indices`` order. ``removed_measured_indices``
+            and ``removed_reference_indices`` give the original rows in
+            rejection order. ``fit_weights`` follows the final inlier order.
         outlier_bic_delta : float, optional
             Extra BIC margin required before the automatic mixture method
             accepts a two-population residual model. The default ``0`` uses
@@ -8157,8 +8497,8 @@ class HyperData:
         ... )  # Requires data.set_rq_calibration(...) first.
         """
         _require_pattern_axes(self.axis_names, 'get_strains')
-        if uncertainty is not None and (not isinstance(uncertainty, str) or uncertainty != 'jackknife'):
-            raise ValueError("uncertainty must be None or 'jackknife'.")
+        n_samples = _simulation_options(uncertainty, n_samples, random_state, center_se,
+                                        reference_se, reference_noise, return_samples, bootstrap_groups)
         if self.is_polar:
             raise ValueError('get_strains requires Cartesian peak coordinates, not a polar dataset.')
         if not isinstance(progress, (bool, np.bool_)):
@@ -8209,6 +8549,10 @@ class HyperData:
         )
         if measurements is not None:
             centers = measurements.result.centers
+        reference = ref_centers if isinstance(ref_centers, StrainReference) else None
+        if reference is not None:
+            reference._validate_for(self, peak_units)
+            ref_centers = reference.centers
         ref_centers_was_none = ref_centers is None
         if ref_centers is None and centers is None:
             raise ValueError("Either 'ref_centers' or 'centers' must be defined.")
@@ -8249,20 +8593,36 @@ class HyperData:
         if intensity_clip not in ('both', 'lower', 'upper'):
             raise ValueError("intensity_clip must be 'both', 'lower', or 'upper'.")
 
+        if weight_cap is not None:
+            if (isinstance(weight_cap, (bool, np.bool_)) or not isinstance(weight_cap, Real)
+                    or not np.isfinite(weight_cap) or weight_cap < 1):
+                raise ValueError("weight_cap must be a finite number >= 1.")
+            if weighting is None and intensity_array is None:
+                raise ValueError("weight_cap requires weighting or intensity_array.")
         reject_peak_outliers = bool(reject_peak_outliers)
         if not isinstance(outlier_method, str):
             raise ValueError(
-                "outlier_method must be 'auto_mixture' or 'robust_zscore'."
+                "outlier_method must be 'auto_mixture', 'robust_zscore' or 'predictive'."
             )
         outlier_method = outlier_method.strip().lower().replace('-', '_')
         if outlier_method in ('mixture', 'gmm', 'auto_gmm'):
             outlier_method = 'auto_mixture'
         if outlier_method in ('zscore', 'z_score', 'robust_z_score'):
             outlier_method = 'robust_zscore'
-        if outlier_method not in ('auto_mixture', 'robust_zscore'):
+        if outlier_method not in ('auto_mixture', 'robust_zscore', 'predictive'):
             raise ValueError(
-                "outlier_method must be 'auto_mixture' or 'robust_zscore'."
+                "outlier_method must be 'auto_mixture', 'robust_zscore' or 'predictive'."
             )
+        predictive = outlier_method == 'predictive'
+        if predictive and reject_peak_outliers:
+            if (isinstance(prediction_tolerance, (bool, np.bool_))
+                    or not isinstance(prediction_tolerance, Real)
+                    or not np.isfinite(prediction_tolerance) or prediction_tolerance <= 0):
+                raise ValueError("predictive rejection requires a finite positive prediction_tolerance "
+                                 "in peak coordinate units.")
+        elif prediction_tolerance is not None:
+            raise ValueError("prediction_tolerance requires outlier_method='predictive' "
+                             "and reject_peak_outliers=True.")
 
         try:
             outlier_bic_delta = float(outlier_bic_delta)
@@ -8328,6 +8688,7 @@ class HyperData:
             outlier_min_peak_fraction=outlier_min_peak_fraction,
             outlier_max_iterations=outlier_max_iterations, outlier_space=outlier_space,
             outlier_method=outlier_method, outlier_bic_delta=outlier_bic_delta,
+            prediction_tolerance=prediction_tolerance, weight_cap=weight_cap,
         )
         modes = ('auto', 'iterative', 'nearest', 'hungarian', 'ordered')
         if not isinstance(match_peaks, str) or match_peaks.lower() not in modes:
@@ -8423,6 +8784,15 @@ class HyperData:
             else:
                 ref_centers = np.mean(centers, where=reference_mask[..., None, None],
                                       axis=tuple(range(len(output_shape))), dtype=float)
+            if uncertainty == 'monte_carlo' and np.isfinite(ref_centers).all(axis=-1).any():
+                # Preserve the exact nominal mean and the original selection,
+                # including missing rows and rejected measurement weights.
+                reference = _build_reference(
+                    self, centers, reference_mask, method='mean', peak_units=peak_units,
+                    min_observations=1 if measurements is not None else int(reference_mask.sum()),
+                    min_snr=None, min_fit_score=None, min_support=None,
+                    center_se=center_se, weights=None, selection=measurements,
+                )
 
         def _prepare_hint(value, trailing_shape, name):
             if value is None:
@@ -8473,10 +8843,24 @@ class HyperData:
         matched_fraction = np.full(output_shape, np.nan)
         angular_coverage = np.full(output_shape, np.nan)
         directional_balance = np.full(output_shape, np.nan)
+        prediction_error = np.full(output_shape, np.nan) if predictive else None
+        prediction_score = np.full(output_shape, np.nan) if predictive else None
+        prediction_status = np.full(output_shape, 'masked', dtype='U24') if predictive else None
         uncertainty_maps = {}
-        if uncertainty == 'jackknife':
+        simulation = None
+        if uncertainty == 'monte_carlo':
+            simulation = _StrainSimulation(
+                centers=centers, measurements=measurements, reference=reference,
+                ref_centers=ref_centers, reference_shape=reference_shape, output_shape=output_shape,
+                center_se=center_se, reference_se=reference_se, reference_noise=reference_noise,
+                n_samples=n_samples, random_state=random_state, return_samples=return_samples,
+                bootstrap_groups=bootstrap_groups,
+            )
+        if uncertainty is not None:
             uncertainty_maps = {key: np.full(output_shape, np.nan)
-                                for key in ('exx_se', 'eyy_se', 'exy_se', 'erot_se', 'max_strain_change')}
+                                for key in ('exx_se', 'eyy_se', 'exy_se', 'erot_se')}
+            if uncertainty == 'jackknife':
+                uncertainty_maps['max_strain_change'] = np.full(output_shape, np.nan)
             uncertainty_maps['uncertainty_status'] = np.full(output_shape, 'masked', dtype='U20')
         initial_match_counts = np.zeros(output_shape, dtype=int)
         outlier_counts = np.zeros(output_shape, dtype=int)
@@ -8523,6 +8907,7 @@ class HyperData:
                     measured, local_weights,
                     ordered=match_peaks == 'ordered', percentile=intensity_percentile,
                     clip=intensity_clip,
+                    require_positive=predictive or weight_cap is not None,
                 )
                 fit, status, initial, condition, steps, info = fitter.fit_pattern(
                     peaks, center, mode=match_peaks, iterations=matching_iterations,
@@ -8530,6 +8915,7 @@ class HyperData:
                     transform=_local_hint(initial_transform, out_idx, 2),
                     translation=_local_hint(initial_translation, out_idx, 1),
                     peak_units=peak_units, ambiguity_ratio=ambiguity_ratio, details=return_transform,
+                    keep_indices=simulation is not None,
                 )
                 if return_transform:
                     if measurements is not None:
@@ -8543,6 +8929,8 @@ class HyperData:
                 if peaks.reference_count:
                     matched_fraction[out_idx] = 0.
                 if fit is None:
+                    if predictive:
+                        prediction_status[out_idx] = 'no_fit'
                     if uncertainty_maps:
                         uncertainty_maps['uncertainty_status'][out_idx] = 'no_fit'
                     continue
@@ -8557,17 +8945,27 @@ class HyperData:
                 outlier_counts[out_idx] = len(fit.keep) - match_counts[out_idx]
                 matched_fraction[out_idx] = match_counts[out_idx] / peaks.reference_count
                 angular_coverage[out_idx], directional_balance[out_idx] = _directional_support(fit, center)
+                if predictive:
+                    prediction_status[out_idx] = fit.outlier_info['status']
+                    prediction_error[out_idx] = np.max(fit.outlier_info['errors'][fit.keep])
+                    prediction_score[out_idx] = np.max(fit.outlier_info['scores'][fit.keep])
                 if uncertainty_maps:
-                    errors, changes, state = _jackknife_fit(
-                        fitter, fit, center, output_basis, output_frame == 'real', ewpc, components,
-                    )
+                    if simulation is None:
+                        errors, changes, state = _jackknife_fit(
+                            fitter, fit, center, output_basis, output_frame == 'real', ewpc, components,
+                        )
+                        if state == 'success':
+                            uncertainty_maps['max_strain_change'][out_idx] = np.nanmax(np.abs(changes[:, :3]))
+                        if return_transform:
+                            info['leave_one_out_changes'] = changes
+                    else:
+                        errors, state = simulation.evaluate(
+                            out_idx, fitter, peaks, fit, center, output_basis, output_frame == 'real',
+                            ewpc, components,
+                        )
                     uncertainty_maps['uncertainty_status'][out_idx] = state
                     for name, value in zip(('exx_se', 'eyy_se', 'exy_se', 'erot_se'), errors):
                         uncertainty_maps[name][out_idx] = value
-                    if state == 'success':
-                        uncertainty_maps['max_strain_change'][out_idx] = np.nanmax(np.abs(changes[:, :3]))
-                    if return_transform:
-                        info['leave_one_out_changes'] = changes
                 if return_transform:
                     transforms[out_idx] = fit.matrix
                     translations[out_idx] = fit.shift
@@ -8595,6 +8993,10 @@ class HyperData:
                 'angular_coverage': angular_coverage,
                 'directional_balance': directional_balance,
                 'uncertainty': uncertainty,
+                'n_samples': n_samples,
+                'reference_noise': simulation.mode if simulation else None,
+                'bootstrap_groups': simulation.groups if simulation else None,
+                'random_state': simulation.seed if simulation else None,
                 **uncertainty_maps,
                 'match_peaks': match_peaks,
                 'matching_iterations': matching_iterations if match_peaks == 'iterative' else 1,
@@ -8605,6 +9007,11 @@ class HyperData:
                 'min_fit_score': min_fit_score,
                 'min_support': min_support,
                 'weighting': weighting,
+                'weight_cap': weight_cap,
+                'prediction_tolerance': prediction_tolerance,
+                'max_prediction_error': prediction_error,
+                'max_prediction_score': prediction_score,
+                'prediction_status': prediction_status,
                 'fit_status': fit_status,
                 'condition_numbers': condition_numbers,
                 'match_radius': match_radius,
@@ -8687,6 +9094,16 @@ class HyperData:
             matched_fraction=matched_fraction,
             angular_coverage=angular_coverage,
             directional_balance=directional_balance,
+            max_prediction_error=prediction_error,
+            max_prediction_score=prediction_score,
+            prediction_status=prediction_status,
+            reference=reference,
+            uncertainty=uncertainty,
+            n_samples=n_samples,
+            random_state=simulation.seed if simulation else None,
+            reference_noise=simulation.mode if simulation else None,
+            bootstrap_groups=simulation.groups if simulation else None,
+            samples=simulation.samples if simulation else None,
             **uncertainty_maps,
         )
         
@@ -10646,11 +11063,14 @@ class ReciprocalSpace:
     
     def get_centers(self, r, ref_coords, show=False, method='CoM', *, return_details=False,
                     iterations=1, max_shift=None, min_snr=None, noise_sigma=None, template=None,
-                    min_fit_score=None, min_support=None):
+                    min_fit_score=None, min_support=None, overlap='independent', max_group_size=4,
+                    disk_radius=None):
         """Refine one Cartesian diffraction pattern in ``(Ky, Kx)`` pixels.
 
         See :meth:`HyperData.get_centers` for radii, methods, background,
-        iterations, shift and SNR limits, and template conventions. With
+        iterations, shift and SNR limits, template conventions,
+        ``method='disk_edge'`` with optional ``disk_radius`` in pixels and
+        ``overlap='joint'`` fitting of supplied neighbors. With
         ``return_details=True`` return a :class:`PeakMeasurements` table
         without scan axes. ``show=True`` displays the refined spots.
         """
@@ -10660,7 +11080,8 @@ class ReciprocalSpace:
             self.array, r, ref_coords, method, show=show, return_details=return_details,
             iterations=iterations, max_shift=max_shift, min_snr=min_snr,
             noise_sigma=noise_sigma, template=template, min_fit_score=min_fit_score,
-            min_support=min_support,
+            min_support=min_support, overlap=overlap, max_group_size=max_group_size,
+            disk_radius=disk_radius,
         )
 
     #TODO: enable functionality for 4-fold symmetry as well

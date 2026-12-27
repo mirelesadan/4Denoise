@@ -76,6 +76,9 @@ Analysis results
 .. autoclass:: fourdenoise.PeakDiagnostics
    :members: scan_shape, processed_mask, load, show
 
+.. autoclass:: fourdenoise.LocalizationComparison
+   :members: methods, common_mask, common_centers, distance_px, summary, show, plot_spot
+
 .. autoclass:: fourdenoise.PeakMeasurements
    :members: scan_shape, valid_mask, plot_diagnostics, plot_spot
 
@@ -87,5 +90,11 @@ not the saved diffraction-array format. See the
 :doc:`peak guide <../guides/peaks-and-strain>` for coordinates, provenance,
 masked entries, and selective numeric-table reads.
 
+.. autoclass:: fourdenoise.StrainReference
+   :members: valid_mask, show
+
+.. autoclass:: fourdenoise.ReferenceSensitivity
+   :members: common_mask, compare, show
+
 .. autoclass:: fourdenoise.StrainResult
-   :members: valid_mask, quality_mask, as_real_space, plot_matches, plot_diagnostics, plot_reliability
+   :members: valid_mask, quality_mask, as_real_space, show, confidence_interval, plot_matches, plot_diagnostics, plot_reliability

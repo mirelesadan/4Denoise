@@ -88,6 +88,8 @@ calibration. Global tensor denoising is not implicitly streamed.
 
 .. automethod:: fourdenoise.DiffractionSource.iter_chunks
 
+.. automethod:: fourdenoise.DiffractionSource.iter_localization
+
 .. automethod:: fourdenoise.DiffractionSource.load
 
 .. automethod:: fourdenoise.DiffractionSource.close
@@ -155,7 +157,13 @@ Peak and strain analysis
 
 .. automethod:: fourdenoise.HyperData.get_centers
 
+.. automethod:: fourdenoise.HyperData.compare_localization
+
 .. automethod:: fourdenoise.HyperData.get_intensities
+
+.. automethod:: fourdenoise.HyperData.get_strain_reference
+
+.. automethod:: fourdenoise.HyperData.reference_sensitivity
 
 .. automethod:: fourdenoise.HyperData.get_strains
 

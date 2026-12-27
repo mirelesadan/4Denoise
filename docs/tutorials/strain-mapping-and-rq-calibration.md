@@ -19,11 +19,17 @@ calibration from a hexagon or use an arbitrary 90-degree component swap.
 ## What You Will Learn
 
 - Supply global or per-pattern references and variable-length measured peaks.
+- Compare strain and rotation errors of [different center estimators](../guides/peaks-and-strain.md#compare-center-estimators),
+  including a template matched to the synthetic spot shape, using only
+  common reflection IDs and successful scan positions.
 - Compare equal and [inverse-variance weights](../guides/peaks-and-strain.md#carry-reliability-into-strain)
   using a separate fit from the original synthetic detector pixels.
 - Reassign neighbors after fitting with `match_peaks="iterative"`. Allow
   missing/extra peaks and measured-intensity weights, retaining invalid fits.
 - Reuse alignment beam-center metadata without confusing it with R/Q orientation.
+- Inspect [held-out predictions](../guides/peaks-and-strain.md#check-predictive-error)
+  before rejecting any pairs. On a separate copy of a synthetic pattern,
+  introduce one wrong bright peak and check which original row was removed.
 - Compare detector components with components along verified real directions.
 - Inspect directional support and leave-one-pair-out sensitivity; store
   [quality criteria](../guides/peaks-and-strain.md#screen-fits-and-estimate-sensitivity)
@@ -31,6 +37,9 @@ calibration from a hexagon or use an arbitrary 90-degree component swap.
 - Inspect match counts, fit statuses, conditioning and residuals with
   `plot_diagnostics()`. Use `plot_matches(index)` to examine the successful
   fit with the largest relative residual at equal aspect ratio.
+- Compare two measured reference regions, separate the mean offset from
+  spatial differences and propagate the shared reference through 500
+  Monte Carlo refits. Inspect a paired contrast and a pointwise interval.
 - Check exact noiseless tensor recovery and pixel/calibrated-coordinate
   equivalence, then export maps with their reporting-frame metadata.
 
@@ -66,6 +75,12 @@ The optional `run_pixel_fit` example is disabled by default for external
 data. It assumes one shared **pixel** reference and small shifts from
 known seed identities. Do not use the ordered fit on independently sorted
 peak detections.
+
+The follow-up region example requires the pixel-fit cell and two or more
+Boolean selections in `reference_masks_input` for external data. It does not
+replace your supplied reference or the original maps. See
+[choosing a reference](../guides/peaks-and-strain.md#choose-and-challenge-the-reference)
+for a separate worked example using the included experimental mini scan.
 
 External data receives no synthetic peaks, beam center, artificial scan mask,
 or R/Q orientation. The lesson requires either current beam metadata or an

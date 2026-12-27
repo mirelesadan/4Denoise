@@ -56,7 +56,9 @@ class AnalysisModuleBoundaryTests(unittest.TestCase):
                      'fourdenoise_diagnostics',
                      'fourdenoise_history',
                      'fourdenoise_axes', 'fourdenoise_braggness', 'fourdenoise_intensity',
-                     'fourdenoise_localization', 'fourdenoise_strain'):
+                     'fourdenoise_localization', 'fourdenoise_comparison', 'fourdenoise_disk',
+                     'fourdenoise_joint', 'fourdenoise_strain',
+                     'fourdenoise_reference', 'fourdenoise_uncertainty'):
             script = (
                 f'import {name}; import sys; '
                 'assert "fourdenoise" not in sys.modules; '

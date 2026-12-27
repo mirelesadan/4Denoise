@@ -286,4 +286,3 @@ class Py4DSTEMLoadingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
-

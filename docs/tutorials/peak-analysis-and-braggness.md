@@ -24,6 +24,8 @@ Core dependencies and an IPython kernel suffice; no microscope file is needed.
   with a contrast SNR map, connected pixel counts and a single-spot overlay.
 - Compare thresholds on weak-spot and diffuse patterns, including false
   detections and missed peaks rather than only ideal overlays.
+- [Compare center estimators](../guides/peaks-and-strain.md#compare-center-estimators)
+  on ragged peak lists without changing the candidate IDs.
 - Check localization against registered reference coordinates when available.
 - Audit the Braggness formula and interpret its validity mask and score map
   separately from detected peaks or intensity-window sums.
@@ -61,6 +63,11 @@ The peak-count map shows how many template maxima passed the chosen rule.
 The peak-window sum includes local background and can double-count overlapping
 integration windows. Background rings require a suitable local model; corrected
 values are not silently clipped.
+
+The separate [overlapping-spots control](../guides/peaks-and-strain.md#fit-overlapping-spots-together)
+compares two independent fits with one joint fit against known centers.
+Set `second_height = 0` to test a spurious second seed. This control always
+uses its own pixels, even if the main input is an experimental scan.
 
 Braggness uses the original selected intensities, not the detected coordinates:
 subtract a full-pattern Gaussian, keep positive residuals, sum the brightest

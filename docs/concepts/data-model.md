@@ -62,7 +62,9 @@ See [peaks and strain](../guides/peaks-and-strain.md) for this distinction.
 | `AlignmentPreview` | Original sampled patterns, their scan indices, fits and estimated detector crop | `data.preview_alignment()` or `source.preview_alignment()` |
 | `AlignmentDiagnostics` | Per-pattern offsets, match scores, screening flags and measured residuals | Second result of `alignment(return_diagnostics=True)` |
 | `PeakScanResult` | Ragged per-pattern coordinates, scores, provenance, and optional intensities | `data.get_peaks(..., return_scan=True)`, `source.get_peaks(...)` without a destination, or `PeakScanResult.load(path)` |
-| `StrainResult` | Fitted components, fitting errors, reference coverage and optional leave-one-out estimates | `data.get_strains(...)` |
+| `StrainReference` | Indexed baseline, scan selection, per-reflection support, dispersion and sampling errors | `data.get_strain_reference(...)` |
+| `ReferenceSensitivity` | Fits over alternative zero regions and differences on common valid positions | `data.reference_sensitivity(...)` |
+| `StrainResult` | Fitted components, residuals, reference coverage and optional jackknife or Monte Carlo errors | `data.get_strains(...)` |
 
 `PeakScanResult` is not itself a `RealSpace` image: each scan position can
 contain a different number of peaks. Its entries are NumPy **object arrays**

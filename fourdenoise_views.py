@@ -83,7 +83,8 @@ def _plot_strain_diagnostics(result, *, axis_units, figsize, show):
     return fig, axes
 
 
-def _plot_strain_matches(result, index, *, show_unmatched, show_residuals, show_influence, figsize, ax, show):
+def _plot_strain_matches(result, index, *, show_unmatched, show_residuals, show_influence,
+                         show_prediction=False, figsize, ax, show):
     """Overlay measured peaks and predictions in the original detector frame."""
     if result.diagnostics is None:
         raise ValueError('plot_matches requires get_strains(..., return_transform=True).')
@@ -100,6 +101,14 @@ def _plot_strain_matches(result, index, *, show_unmatched, show_residuals, show_
     if not result.valid_mask[index]:
         raise ValueError(f'No valid peak fit at {index}: {result.fit_status[index]}.')
     info = result.diagnostics['matching_information'][index]
+    if not isinstance(show_prediction, (bool, np.bool_)):
+        raise TypeError('show_prediction must be boolean.')
+    if show_prediction:
+        prediction = info.get('prediction')
+        if prediction is None:
+            raise ValueError("show_prediction requires get_strains(..., outlier_method='predictive').")
+        if not np.isfinite(prediction['initial_scores']).all():
+            raise ValueError(f'Incomplete held-out predictions at {index}.')
     if not isinstance(show_influence, (bool, np.bool_)):
         raise TypeError('show_influence must be boolean.')
     if show_influence:
@@ -149,6 +158,17 @@ def _plot_strain_matches(result, index, *, show_unmatched, show_residuals, show_
     scatter(rejected, 'Rejected measured', 's', '#b44932', 48, facecolors='none')
     scatter(rejected_ref, 'Rejected reference', '+', '#b44932', 48)
     connectors(rejected, rejected_ref, '#b44932', 'dashed')
+    if show_prediction:
+        worst = int(np.argmax(prediction['initial_scores']))
+        observed = info['matched_measured_indices'][worst]
+        target = info['matched_reference_indices'][worst]
+        expected = prediction['initial_predictions'][[worst]]
+        error = prediction['initial_errors'][worst]
+        label = (f'Predict measured {observed}, ref {target}\n'
+                 f'Raw: {error:.3g} {result.peak_units}\n'
+                 f"Adjusted: {prediction['initial_scores'][worst]:.3g} {result.peak_units}")
+        scatter(expected, label, 'D', '#7a4297', 140, facecolors='none', linewidths=1.7)
+        connectors(measured[[observed]], expected, '#7a4297', 'dotted')
     if show_unmatched:
         filtered = info['intensity_filtered_indices']
         ambiguous = info['ambiguous_measured_indices']

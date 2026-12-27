@@ -63,7 +63,8 @@ class _PeakSelection:
     reference_count: int
 
     @classmethod
-    def prepare(cls, reference, measured, weights, *, ordered, percentile, clip):
+    def prepare(cls, reference, measured, weights, *, ordered, percentile, clip,
+                require_positive=False):
         reference, rows = _valid_peaks(reference, 'ref_centers')
         measured, cols = _valid_peaks(measured, 'centers')
         reference_count = len(rows)
@@ -82,6 +83,12 @@ class _PeakSelection:
             keep = _intensity_keep_mask(weights, percentile, clip)
             filtered = cols[~keep]
             cols, weights = cols[keep], weights[keep]
+        if require_positive and weights is not None:
+            # Zero-weight rows must not vote in the unweighted prediction
+            # step or win a match that a contributing peak could have used.
+            usable = np.isfinite(weights) & (weights > 0)
+            filtered = np.union1d(filtered, cols[~usable])
+            cols, weights = cols[usable], weights[usable]
         if ordered:
             # Ordered correspondence refers to original row identities, not
             # compressed row numbers after NaN or intensity filtering.
@@ -95,6 +102,8 @@ class _PeakSelection:
         """Keep diagnostic snapshots independent of later edits to user inputs."""
         result = dict(info, reference=self.reference.copy(), measured=self.measured.copy(),
                       intensity_filtered_indices=self.filtered)
+        if 'held_out_reference_indices' in info:
+            result['held_out_reference_indices'] = self.ref_indices[info['held_out_reference_indices']]
         for name, values, mapping in (
             ('reference', self.reference, self.ref_indices), ('measured', self.measured, self.measured_indices),
         ):
@@ -111,6 +120,13 @@ class _PeakSelection:
         if fit is not None:
             result['inlier_mask'] = fit.keep
             result['residual_distances'] = fit.residuals
+            result['fit_weights'] = None if fit.weights is None else fit.weights.copy()
+            if fit.outlier_info is not None and fit.outlier_info['method'] == 'predictive':
+                prediction = fit.outlier_info
+                for axis in ('reference', 'measured'):
+                    ids = result[f'matched_{axis}_indices']
+                    prediction[f'removed_{axis}_indices'] = ids[prediction['removed_pairs']]
+                result['prediction'] = prediction
         return result
 
 
@@ -139,10 +155,17 @@ def _strain_components(matrix, basis, real_frame, ewpc):
     if reporting.ndim == 2:
         rotation, stretch = polar(reporting)
     else:
-        # Same right polar decomposition for a stack of deletion refits.
-        u, singular, vh = np.linalg.svd(reporting)
-        rotation = u @ vh
-        stretch = (vh.swapaxes(-1, -2) * singular[..., None, :]) @ vh
+        # The solvers reject nonpositive determinants. For A = R S with
+        # S symmetric positive definite, (a+d, c-b) = tr(S) (cos, sin).
+        # Recover the same right polar factors without an SVD per draw.
+        trace = reporting[..., 0, 0] + reporting[..., 1, 1]
+        skew = reporting[..., 1, 0] - reporting[..., 0, 1]
+        magnitude = np.hypot(trace, skew)
+        rotation = np.empty_like(reporting)
+        rotation[..., 0, 0] = rotation[..., 1, 1] = trace / magnitude
+        rotation[..., 1, 0] = skew / magnitude
+        rotation[..., 0, 1] = -rotation[..., 1, 0]
+        stretch = rotation.swapaxes(-1, -2) @ reporting
     angle = np.arctan2(rotation[..., 1, 0], rotation[..., 0, 0])
     if real_frame:
         values = (1 - stretch[..., 0, 0], 1 - stretch[..., 1, 1], -stretch[..., 0, 1], angle)
@@ -178,16 +201,63 @@ def _directional_support(fit, center):
     return max(0., coverage), max(0., float(balance))
 
 
+def _deletion_updates(engine, reference, measured, weights, center, threshold):
+    """Compute all rank-one deletion updates from one thin SVD in linear space.
+
+    Work in weighted, centered coordinates. With a fitted translation,
+    centering makes the intercept orthogonal to both position columns.
+    It adds w_i / sum(w) to leverage, but not to the slope update vector.
+    """
+    x, y = reference - center, measured - center
+    if engine.fit_translation:
+        x = x - np.average(x, axis=0, weights=weights)
+        y = y - np.average(y, axis=0, weights=weights)
+    if weights is not None:
+        root = np.sqrt(weights)[:, None]
+        x = x * root
+        y = y * root
+    u, singular, vh = np.linalg.svd(x, full_matrices=False)
+    gap = 1. - np.sum(u**2, axis=1)
+    if engine.fit_translation:
+        gap -= 1. / len(x) if weights is None else weights / weights.sum()
+    # Every centered deletion has minimum singular value at least
+    # s_min * sqrt(1 - h_ii). Fall back if this bound is inconclusive
+    # or the subtraction would amplify roundoff substantially.
+    smallest = gap.min()
+    if smallest < .01 or singular[0] >= threshold * singular[1] * np.sqrt(smallest):
+        return None
+    influence = (u / singular) @ vh
+    matrix = ((y.T @ u) / singular) @ vh
+    residual = (y - x @ matrix.T) / gap[:, None]
+    return matrix - residual[:, :, None] * influence[:, None, :]
+
+
 def _deletion_transforms(engine, reference, measured, weights, center):
-    """Evaluate independent leave-one-out fits in small stacks.
+    """Evaluate independent leave-one-out fits without large quadratic arrays.
 
     Use thin SVD (not normal equations) for the two-column reference
     matrix. A near-singular or borderline case returns None so the caller
     can use the standard scalar solver and its exact rejection rules.
     """
     n = len(reference)
-    if n > 64:  # Avoid quadratic scratch space on a high-peak-count pattern.
+    threshold = min(1e3, engine.max_condition_number * (1 - 1e-10))
+    if n >= 16:
+        transforms = _deletion_updates(engine, reference, measured, weights, center, threshold)
+    else:
+        transforms = _batched_deletions(engine, reference, measured, weights, center, threshold)
+    if transforms is None:
         return None
+    det = np.linalg.det(transforms)
+    # Leave reflections and nearly singular transforms to the checked solver.
+    scale_sq = np.maximum(1., np.sum(transforms ** 2, axis=(1, 2)))
+    if not np.isfinite(det).all() or np.any(det <= scale_sq * 1e-6):
+        return None
+    return transforms
+
+
+def _batched_deletions(engine, reference, measured, weights, center, threshold):
+    """Solve small groups of independent two-column systems together."""
+    n = len(reference)
     rows = np.arange(n - 1)
     take = rows + (rows >= np.arange(n)[:, None])
     X = (reference - center)[take]
@@ -203,17 +273,10 @@ def _deletion_transforms(engine, reference, measured, weights, center):
         Y *= scale
     u, singular, vh = np.linalg.svd(X, full_matrices=False)
     # Near the user limit use lstsq, including its exact cutoff semantics.
-    threshold = min(1e3, engine.max_condition_number * (1 - 1e-10))
     if np.any(singular[:, 0] >= threshold * singular[:, 1]):
         return None
     # Each row vector satisfies Y = X @ F.T in detector coordinates.
-    transforms = (Y.swapaxes(-1, -2) @ u / singular[:, None, :]) @ vh
-    det = np.linalg.det(transforms)
-    # Leave reflections and nearly singular transforms to the checked solver.
-    scale_sq = np.maximum(1., np.sum(transforms ** 2, axis=(1, 2)))
-    if not np.isfinite(det).all() or np.any(det <= scale_sq * 1e-6):
-        return None
-    return transforms
+    return (Y.swapaxes(-1, -2) @ u / singular[:, None, :]) @ vh
 
 
 def _individual_deletions(engine, reference, measured, weights, center):
@@ -232,6 +295,54 @@ def _individual_deletions(engine, reference, measured, weights, center):
     return transforms
 
 
+def _checked_deletions(engine, reference, measured, weights, center):
+    """Share condition, rank and orientation checks between both deletion tests."""
+    args = engine, reference, measured, weights, center
+    try:
+        matrices = _deletion_transforms(*args)
+    except np.linalg.LinAlgError:
+        matrices = None
+    return _individual_deletions(*args) if matrices is None else matrices
+
+
+def _held_out_predictions(engine, reference, measured, center):
+    """Predict each measured point from the other pairs, in detector coordinates.
+
+    Use equal weights for screening: the brightest point can itself be wrong.
+    When translations are fitted, both means must exclude the held-out row.
+    A degenerate deletion has no prediction, not zero error.
+    """
+    n = len(reference)
+    if n <= (3 if engine.fit_translation else 2):
+        return np.full_like(measured, np.nan, dtype=float)
+    matrices = _checked_deletions(engine, reference, measured, None, center)
+    x = reference - center
+    origin = center
+    if engine.fit_translation:
+        y = measured - center
+        origin = center + (y.sum(axis=0) - y) / (n - 1)
+        x = x - (x.sum(axis=0) - x) / (n - 1)
+    return np.einsum('nij,nj->ni', matrices, x) + origin
+
+
+def _prediction_scale(reference, center, translate):
+    """Scale held-out errors to the noise of a single measured coordinate.
+
+    For equal independent errors with variance s^2, the deleted residual
+    has variance s^2 / (1 - h_ii). Compute the hat diagonal from a thin
+    SVD, including the intercept's 1/n contribution for a translated fit.
+    This only accounts for geometry, not heterogeneous detector noise.
+    """
+    x = reference - center
+    if translate:
+        x = x - x.mean(axis=0)
+    u = np.linalg.svd(x, full_matrices=False)[0]
+    leverage = np.sum(u**2, axis=1)
+    if translate:
+        leverage += 1. / len(reference)
+    return np.sqrt(np.clip(1. - leverage, 0., 1.))
+
+
 def _jackknife_fit(engine, fit, center, basis, real_frame, ewpc, components):
     """Delete one contributing pair at a time with fixed matching and rejection.
 
@@ -246,14 +357,8 @@ def _jackknife_fit(engine, fit, center, basis, real_frame, ewpc, components):
     invalid = np.full(4, np.nan)
     if n <= (3 if engine.fit_translation else 2):
         return invalid, changes, 'insufficient_pairs'
-    args = (engine, fit.reference[active], fit.measured[active],
-            None if weights is None else weights[active], center)
-    try:
-        matrices = _deletion_transforms(*args)
-    except np.linalg.LinAlgError:
-        matrices = None
-    if matrices is None:
-        matrices = _individual_deletions(*args)
+    matrices = _checked_deletions(engine, fit.reference[active], fit.measured[active],
+                                  None if weights is None else weights[active], center)
     solved = np.isfinite(matrices).all(axis=(1, 2))
     if np.any(solved):
         try:
@@ -343,7 +448,8 @@ def _gated_assignment(distances, radius):
 def _match_peak_candidates(reference, measured, center, *, mode='auto',
                            radius=None, rotation=None, transform=None,
                            translation=None, fit_translation=False,
-                           peak_units='pixels', ambiguity_ratio=None, details=True):
+                           peak_units='pixels', ambiguity_ratio=None, details=True,
+                           held_out=None):
     """One-to-one local matching without centroids distorted by missing peaks.
 
     Initial transforms are used only to predict candidates; strain fitting
@@ -388,7 +494,14 @@ def _match_peak_candidates(reference, measured, center, *, mode='auto',
             score = (len(rows), -float(np.sum(distances[rows, columns])), -float(np.linalg.norm(candidate)))
             if best is None or score > best:
                 best, shift = score, candidate
-    distances = cdist(predicted + shift, measured)
+    predicted += shift
+    if held_out is not None:
+        # A previously assigned bright peak must not draw the next search
+        # toward itself. Keep the fitted prediction on unstable extrapolation.
+        previous, independent = held_out
+        usable = np.linalg.norm(independent - predicted[previous], axis=1) <= gate
+        predicted[previous[usable]] = independent[usable]
+    distances = cdist(predicted, measured)
     if mode == 'ordered':
         rows = columns = np.arange(min(len(reference), len(measured)))
     else:
@@ -419,6 +532,9 @@ def _match_peak_candidates(reference, measured, center, *, mode='auto',
         'matched_reference_indices': rows[keep], 'matched_measured_indices': columns[keep],
         'status': status,
     }
+    if held_out is not None:
+        info['held_out_reference_indices'] = previous[usable]
+        info['held_out_positions'] = independent[usable]
     return rows[keep], columns[keep], info
 
 @dataclass(slots=True)
@@ -435,12 +551,94 @@ class _StrainFitEngine:
     outlier_space: str = 'radial_angular'
     outlier_method: str = 'auto_mixture'
     outlier_bic_delta: float = 0.0
+    prediction_tolerance: float | None = None
+    weight_cap: float | None = None
+
+    def _cap_weights(self, weights):
+        """Cap weights relative to the median of the current contributing pairs."""
+        if weights is None or self.weight_cap is None:
+            return weights
+        median = np.median(weights)
+        return np.minimum(weights, self.weight_cap * median)
+
+    def _predictive_screen(self, reference, measured, weights, center, minimum):
+        """Delete at most one uniquely worst pair per round and recompute.
+
+        All arrays except the rejection sequence use matched-pair order.
+        Retain each rejected row's prediction at its decision time. Stop
+        rather than break ties by peak order or hide an unsolvable deletion.
+        """
+        n = len(reference)
+        keep = np.ones(n, bool)
+        predicted = np.full((n, 2), np.nan)
+        errors = np.full(n, np.nan)
+        scores = np.full(n, np.nan)
+        removed = []
+        minimum = max(minimum, self.min_peak_pairs, 4 if self.fit_translation else 3)
+        while True:
+            active = np.flatnonzero(keep)
+            local = _held_out_predictions(self, reference[keep], measured[keep], center)
+            distances = np.linalg.norm(measured[keep] - local, axis=1)
+            predicted[active] = local
+            errors[active] = distances
+            # A high-leverage peak may be the only one that constrains an
+            # axis. Large extrapolation errors alone must not discard it.
+            scale = _prediction_scale(reference[keep], center, self.fit_translation)
+            local_scores = distances * scale
+            local_scores[scale <= np.sqrt(np.finfo(float).eps)] = np.nan
+            scores[active] = local_scores
+            if not removed:
+                first = errors.copy()
+                first_predictions = predicted.copy()
+                first_scores = scores.copy()
+            if len(active) <= (3 if self.fit_translation else 2):
+                status = 'insufficient_pairs'
+                break
+            if not np.isfinite(local_scores).all():
+                status = 'invalid_refit'
+                break
+            if not self.reject_peak_outliers:
+                status = 'diagnostic'
+                break
+            worst = int(np.argmax(local_scores))
+            if local_scores[worst] <= self.prediction_tolerance:
+                status = 'within_tolerance'
+                break
+            if len(active) <= minimum:
+                status = 'minimum_pairs'
+                break
+            if len(removed) >= self.outlier_max_iterations:
+                status = 'iteration_limit'
+                break
+            if np.count_nonzero(np.isclose(local_scores, local_scores[worst],
+                                           rtol=1e-10, atol=0.)) > 1:
+                status = 'ambiguous_worst'
+                break
+            drop = active[worst]
+            candidate = keep.copy()
+            candidate[drop] = False
+            if weights is not None:
+                # A valid equal-weight deletion can fail under extreme weights.
+                try:
+                    self._fit_peak_transform(reference[candidate], measured[candidate], center,
+                                             self._cap_weights(weights[candidate]))
+                except np.linalg.LinAlgError:
+                    status = 'invalid_weighted_refit'
+                    break
+            keep = candidate
+            removed.append(drop)
+        return keep, dict(method='predictive', status=status, initial_errors=first,
+                          initial_predictions=first_predictions, errors=errors,
+                          initial_scores=first_scores, scores=scores,
+                          predictions=predicted, removed_pairs=np.asarray(removed, dtype=int))
 
     def _fit_assignment(self, ref, measured, weights, center, info, iteration, minimum):
         """Fit the complete original coordinates, never a product of incremental fits."""
         keep = np.ones(len(ref), dtype=bool)
         probabilities = model = None
-        if self.reject_peak_outliers:
+        if self.outlier_method == 'predictive':
+            keep, model = self._predictive_screen(ref, measured, weights, center, minimum)
+        elif self.reject_peak_outliers:
             keep, _, probabilities, model = self._reject_peak_outliers(
                 ref, measured, weights, center, minimum,
             )
@@ -449,6 +647,7 @@ class _StrainFitEngine:
         else:
             selected = ref, measured, weights
         x, y, w = selected
+        w = self._cap_weights(w)
         matrix, shift, condition = self._fit_peak_transform(x, y, center, w, return_condition=True)
         residuals = self._peak_residual_distances(ref, measured, matrix, shift, center)
         rmse, relative = self._fit_residual_quality(x, residuals[keep], center, w)
@@ -456,14 +655,16 @@ class _StrainFitEngine:
                         probabilities, model, info, iteration, x, y, w)
 
     def fit_pattern(self, peaks, center, *, mode, iterations, radius, rotation,
-                    transform, translation, peak_units, ambiguity_ratio, details):
+                    transform, translation, peak_units, ambiguity_ratio, details,
+                    keep_indices=False):
         """Alternate gated assignment and fitting, keeping the best valid fit.
 
         An unchanged assignment implies an unchanged deterministic weighted
         fit. Stop there or on a cycle. A later failed fit never erases an
         earlier valid one. For iterative fits compare the gain over leaving
         each pair unmatched: one minus its squared residual in gate units,
-        clipped at zero. The gate is fixed from the first prediction.
+        clipped at zero. Predictive rejection substitutes adjusted held-out
+        errors when available. The gate radius stays fixed after pass one.
         """
         ref = peaks.reference[peaks.ref_indices]
         measured = peaks.measured[peaks.measured_indices]
@@ -471,6 +672,9 @@ class _StrainFitEngine:
         limit = iterations if mode == 'iterative' else 1
         best = None
         best_score = None
+        held_out = None
+        predictive_matching = (self.reject_peak_outliers and self.outlier_method == 'predictive'
+                               and self.outlier_max_iterations > 0)
         seen = set()
         previous = None
         history = []
@@ -490,7 +694,12 @@ class _StrainFitEngine:
                 radius=radius, rotation=rotation, transform=transform,
                 translation=translation, fit_translation=self.fit_translation,
                 peak_units=peak_units, ambiguity_ratio=ambiguity_ratio, details=details,
+                held_out=held_out,
             )
+            if keep_indices and not details:
+                # Propagate errors in original row order without retaining
+                # complete diagnostic snapshots or ordered distance tables.
+                info.update(matched_reference_indices=rows, matched_measured_indices=cols)
             if iteration == 1:
                 initial = len(rows)
                 radius = info['match_radius']
@@ -525,7 +734,18 @@ class _StrainFitEngine:
             if limit == 1:
                 best = current
                 break
-            errors = np.minimum(current.residuals[current.keep] / radius, 1.0)
+            distances = current.residuals[current.keep]
+            if predictive_matching:
+                prediction = current.outlier_info
+                # Each retained row was checked against the same final set.
+                # Rejected rows and previously unmatched rows use the refit.
+                scores = prediction['scores'][current.keep]
+                if np.isfinite(scores).all():
+                    distances = scores
+                    held_out = rows[current.keep], prediction['predictions'][current.keep]
+                else:
+                    held_out = None
+            errors = np.minimum(distances / radius, 1.0)
             score = (float(np.sum(1.0 - errors ** 2)), count, -current.rmse)
             if best_score is None or score > best_score:
                 best_score, best = score, current
@@ -720,7 +940,7 @@ class _StrainFitEngine:
         for _ in range(self.outlier_max_iterations):
             if np.count_nonzero(keep) < min_remaining:
                 break
-            current_weights = weights[keep] if weights is not None else None
+            current_weights = self._cap_weights(weights[keep]) if weights is not None else None
             transform_matrix, translation = self._fit_peak_transform(reference[keep], measured[keep], strain_center, weights=current_weights)
             kept_indices = np.flatnonzero(keep)
             # Do not fit an outlier model to ordinary solver roundoff.
@@ -763,7 +983,7 @@ class _StrainFitEngine:
             try:
                 self._fit_peak_transform(
                     reference[candidate_keep], measured[candidate_keep], strain_center,
-                    weights=weights[candidate_keep] if weights is not None else None,
+                    weights=self._cap_weights(weights[candidate_keep]) if weights is not None else None,
                 )
             except np.linalg.LinAlgError:
                 break
